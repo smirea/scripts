@@ -65,8 +65,17 @@ export const UPDATE_STEPS: Step[] = [
 
 function homebrew(dryRun: boolean): string[] {
 	exec(['brew', 'update'], dryRun, BREW_ENV);
-	const outdated = run(['brew', 'outdated', '--quiet'], { env: BREW_ENV }).split('\n').filter(Boolean);
-	const upgrade = outdated.filter(name => !HELD[name]);
+	const outdated = JSON.parse(run(['brew', 'outdated', '--json=v2'], { env: BREW_ENV })) as {
+		formulae: { name: string }[];
+		casks: { name: string }[];
+	};
+	const formulae = outdated.formulae.map(formula => formula.name);
+	const blocked = blockedCasks(outdated.casks.map(cask => cask.name));
+	for (const fix of blocked.values()) needsPerson(fix);
+	const upgrade = [
+		...formulae.filter(name => !HELD[name]),
+		...outdated.casks.map(cask => cask.name).filter(name => !blocked.has(name)),
+	];
 	if (upgrade.length) exec(['brew', 'upgrade', ...upgrade], dryRun, BREW_ENV);
 	try {
 		exec(['brew', 'cleanup', '--prune=all'], dryRun, BREW_ENV);
@@ -78,7 +87,38 @@ function homebrew(dryRun: boolean): string[] {
 			`warning: brew can't delete root-owned old kegs; run \`sudo rm -rf ${kegs.map(keg => keg.trim()).join(' ')}\``,
 		);
 	}
-	return outdated.filter(name => HELD[name]).map(name => `held ${name}: ${HELD[name]}`);
+	return formulae.filter(name => HELD[name]).map(name => `held ${name}: ${HELD[name]}`);
+}
+
+/**
+ * Outdated casks `brew upgrade` would fail on, with the fix for each. One failed cask makes the whole command exit 1,
+ * so these are left out and the rest still upgrade.
+ */
+function blockedCasks(tokens: string[]): Map<string, string> {
+	const blocked = new Map<string, string>();
+	if (!tokens.length) return blocked;
+	const { casks } = JSON.parse(run(['brew', 'info', '--cask', '--json=v2', ...tokens], { env: BREW_ENV })) as {
+		casks: { token: string; artifacts: Record<string, unknown>[] }[];
+	};
+	const passwordless = canSudo(['/usr/sbin/installer']);
+	for (const { token, artifacts } of casks) {
+		// The upgrade first moves the installed app aside, and stops when someone deleted it by hand.
+		const missingApp = artifacts
+			.filter(artifact => 'app' in artifact && typeof artifact.target === 'string')
+			.map(artifact => artifact.target as string)
+			.find(target => !existsSync(target));
+		if (missingApp)
+			blocked.set(
+				token,
+				`cask ${token} can't upgrade because ${missingApp} is gone; run \`brew reinstall --cask ${token}\`, or \`brew uninstall --cask --force ${token}\` if you deleted it on purpose`,
+			);
+		else if (!passwordless && artifacts.some(artifact => 'pkg' in artifact || 'installer' in artifact))
+			blocked.set(
+				token,
+				`cask ${token} installs a .pkg, which asks for your password; run \`brew upgrade --cask ${token}\` in a terminal`,
+			);
+	}
+	return blocked;
 }
 
 const tailscaleStatus = () =>
