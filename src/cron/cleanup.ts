@@ -18,7 +18,7 @@ import { DEFAULT_RECLAIM_WATERMARK_GB, pruneAbandoned, reclaimDisk } from '../ut
 import { run } from '../utils/shell';
 import { gc as simulatorGc } from '../utils/simulators';
 import { cleanRepoBuildCaches, isPathStale } from '../utils/worktreeCache';
-import { allocated, human, LOG_FILE, STATE_DIR, type Step } from './steps';
+import { allocated, human, LOG_FILE, needsPerson, STATE_DIR, type Step } from './steps';
 import { cleanT3Userdata } from './t3Userdata';
 
 const home = homedir();
@@ -205,10 +205,12 @@ function hasFullDiskAccess(): boolean {
 }
 
 function emptyTrash(dryRun: boolean): string[] {
-	if (!hasFullDiskAccess())
-		throw new Error(
-			`Without Full Disk Access macOS hides what is in ${TRASH}. Grant it to ${realpathSync(process.execPath)} in System Settings → Privacy & Security → Full Disk Access (+, then ⌘⇧G and paste the path), and to your terminal app for manual runs.`,
+	if (!hasFullDiskAccess()) {
+		needsPerson(
+			`without Full Disk Access macOS hides what is in ${TRASH}, so it was not emptied. Grant it to ${realpathSync(process.execPath)} in System Settings → Privacy & Security → Full Disk Access (+, then ⌘⇧G and paste the path), and to your terminal app for manual runs.`,
 		);
+		return [];
+	}
 	const items = readdirSync(TRASH).filter(name => name !== '.DS_Store');
 	if (!items.length) return ['Trash is empty'];
 	const bytes = allocated(TRASH);

@@ -247,8 +247,8 @@ export async function setup(cwd: string, { resetData = false, branchTimeoutMs = 
 		step(['bun', 'run', 'worktree:setup'], root);
 		summary.push('  repo   bun run worktree:setup');
 	} else if (existsSync(legacy) && !readFileSync(legacy, 'utf8').includes('agent-t3-worktree')) {
-		// TODO(2026-11): delete once procrastimate and a-better-me ship `worktree:setup`; until then their own script holds
-		// repo steps (codegen, ./sim) that T3 no longer calls directly.
+		// TODO: delete once smirea/t3code ships `worktree:setup`; its scripts/setup-worktree.ts (env files, `vp i`) only
+		// runs through here. procrastimate moved to `worktree:setup` and a-better-me dropped its script (checked 2026-11-28).
 		step(['bun', legacy], root);
 		summary.push('  repo   bun scripts/setup-worktree.ts');
 	}
