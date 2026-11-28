@@ -1,4 +1,5 @@
 import { Database } from 'bun:sqlite';
+import { spawnSync } from 'node:child_process';
 import {
 	closeSync,
 	existsSync,
@@ -170,17 +171,42 @@ export type T3DatabaseCompactOptions = {
 	minWalBytes?: number;
 	minFreeFloorBytes?: number;
 	freeSpace?: () => number;
+	/** Other processes with any of `files` open, as "name (pid N)". */
+	otherHolders?: (files: string[]) => string[];
+	busyTimeoutMs?: number;
 };
 
-function isBusyError(error: unknown): boolean {
-	const message = error instanceof Error ? error.message : String(error);
-	return /SQLITE_BUSY|database is locked/i.test(message);
+/** The row `PRAGMA wal_checkpoint` returns instead of throwing when readers stop it. */
+export type CheckpointResult = { busy: number; log: number; checkpointed: number };
+
+/** TRUNCATE only empties the WAL when no reader holds a snapshot in it; otherwise it reports busy and keeps every frame. */
+export const checkpointBlocked = (row: CheckpointResult) => row.busy !== 0 || row.checkpointed < row.log;
+
+export function lsofHolders(files: string[]): string[] {
+	const result = spawnSync('lsof', ['-F', 'pc', '--', ...files], { encoding: 'utf8' });
+	// lsof exits 1 with no output when none of the files is open.
+	if (result.status === 1 && !result.stdout && !result.stderr?.trim()) return [];
+	if (result.status !== 0)
+		throw new Error(
+			`\`lsof -F pc -- ${files.join(' ')}\` failed (exit ${result.status}), so it is unknown whether T3 Code has the database open: ${result.stderr.trim()}`,
+		);
+	const holders = new Map<number, string>();
+	let pid = 0;
+	for (const line of result.stdout.split('\n')) {
+		if (line.startsWith('p')) pid = Number(line.slice(1));
+		else if (line.startsWith('c') && pid !== process.pid) holders.set(pid, line.slice(1));
+	}
+	return [...holders].map(([id, name]) => `${name} (pid ${id})`);
 }
 
+const fileSize = (file: string) => (existsSync(file) ? statSync(file).size : 0);
+
 /**
- * Reclaims uncompacted freelist pages and oversized WAL files in T3 Code's `statev2.sqlite`.
- * Refuses to touch the DB while any T3 run is active or when free disk is under 2x DB size, so `VACUUM`
- * can never stall an active run or trigger `SQLITE_FULL`.
+ * Reclaims uncompacted freelist pages and oversized WAL files in T3 Code's `statev2.sqlite`, only while no other
+ * process has it open. On 2026-11-28 a VACUUM next to the running T3 server grew it from 4.2 GB to 7.5 GB: a server
+ * connection held a read snapshot from before the VACUUM, so the checkpoint after it reported busy, the DB kept its old
+ * pages, and the WAL held a second, compacted copy. The server also writes to the DB, and VACUUM holds the write lock
+ * for minutes. Free disk under 2x DB size skips it too, so VACUUM can never hit `SQLITE_FULL`.
  */
 export function compactT3Database(options: T3DatabaseCompactOptions = {}): string[] {
 	const dbPath = options.dbPath ?? join(DEFAULT_T3_USERDATA, 'statev2.sqlite');
@@ -191,87 +217,68 @@ export function compactT3Database(options: T3DatabaseCompactOptions = {}): strin
 	const minWalBytes = options.minWalBytes ?? MIN_WAL_CHECKPOINT_BYTES;
 	const minFreeFloorBytes = options.minFreeFloorBytes ?? MIN_VACUUM_FREE_FLOOR_BYTES;
 	const freeSpace = options.freeSpace ?? freeBytes;
+	const otherHolders = options.otherHolders ?? lsofHolders;
+	const walPath = `${dbPath}-wal`;
+	const shmPath = `${dbPath}-shm`;
+	const totalBytes = () => fileSize(dbPath) + fileSize(walPath) + fileSize(shmPath);
 
-	let pageSize = 0;
-	let freelistCount = 0;
-	let activeRuns = 0;
 	const ro = new Database(dbPath, { readonly: true });
+	let freelistBytes = 0;
 	try {
-		pageSize = (ro.query('PRAGMA page_size').get() as { page_size: number } | null)?.page_size ?? 4096;
-		freelistCount = (ro.query('PRAGMA freelist_count').get() as { freelist_count: number } | null)?.freelist_count ?? 0;
-		const hasRunsTable =
-			ro
-				.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'orchestration_v2_projection_runs' LIMIT 1")
-				.get() !== null;
-		if (hasRunsTable) {
-			activeRuns =
-				(
-					ro
-						.query(
-							"SELECT COUNT(*) AS count FROM orchestration_v2_projection_runs WHERE status NOT IN ('completed', 'cancelled', 'failed', 'interrupted', 'rolled_back')",
-						)
-						.get() as { count: number } | null
-				)?.count ?? 0;
-		}
+		const pageSize = (ro.query('PRAGMA page_size').get() as { page_size: number } | null)?.page_size ?? 4096;
+		const freelistCount =
+			(ro.query('PRAGMA freelist_count').get() as { freelist_count: number } | null)?.freelist_count ?? 0;
+		freelistBytes = freelistCount * pageSize;
 	} finally {
 		ro.close();
 	}
 
-	const walPath = `${dbPath}-wal`;
-	const dbBytes = statSync(dbPath).size;
-	const walBytes = existsSync(walPath) ? statSync(walPath).size : 0;
-	const freelistBytes = freelistCount * pageSize;
+	const dbBytes = fileSize(dbPath);
+	const walBytes = fileSize(walPath);
+	const state = `${human(freelistBytes)} freelist in ${human(dbBytes)} DB, ${human(walBytes)} WAL`;
 	const needsVacuum = freelistBytes >= minReclaimBytes;
 	const needsCheckpoint = walBytes >= minWalBytes;
 
-	if (!needsVacuum && !needsCheckpoint) {
-		return [`statev2.sqlite: clean (${human(dbBytes)}, ${human(freelistBytes)} freelist, ${human(walBytes)} WAL)`];
-	}
-	if (activeRuns > 0) {
+	if (!needsVacuum && !needsCheckpoint) return [`statev2.sqlite: clean (${state})`];
+	const holders = otherHolders([dbPath, walPath].filter(existsSync));
+	if (holders.length)
 		return [
-			`statev2.sqlite: skipped (${activeRuns} active T3 ${activeRuns === 1 ? 'run' : 'runs'}; ${human(freelistBytes)} freelist in ${human(dbBytes)} DB, ${human(walBytes)} WAL)`,
+			`statev2.sqlite: skipped while ${holders.join(', ')} has it open (${state})${needsVacuum ? '; quit T3 Code, then run `cron cleanup` to compact it' : ''}`,
 		];
-	}
 	if (needsVacuum) {
 		const requiredFree = Math.max(dbBytes * 2, minFreeFloorBytes);
 		const available = freeSpace();
-		if (available < requiredFree) {
+		if (available < requiredFree)
 			return [
 				`statev2.sqlite: skipped VACUUM (need ${human(requiredFree)} free for ${human(dbBytes)} DB, only ${human(available)} free)`,
 			];
-		}
 	}
-	if (dryRun) {
-		return [
-			needsVacuum
-				? `statev2.sqlite: would VACUUM and checkpoint WAL (${human(dbBytes)}, ~${human(freelistBytes)} freelist reclaimable, ${human(walBytes)} WAL)`
-				: `statev2.sqlite: would checkpoint WAL (${human(walBytes)} WAL)`,
-		];
-	}
+	if (dryRun) return [`statev2.sqlite: would ${needsVacuum ? 'VACUUM and ' : ''}checkpoint the WAL (${state})`];
 
+	const before = totalBytes();
 	const rw = new Database(dbPath);
 	try {
-		rw.exec('PRAGMA busy_timeout = 5000;');
-		rw.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+		rw.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 5000};`);
+		const checkpoint = () => rw.query('PRAGMA wal_checkpoint(TRUNCATE)').get() as CheckpointResult;
+		const first = checkpoint();
+		if (checkpointBlocked(first))
+			return [
+				`statev2.sqlite: skipped, a reader that opened since the open-file check blocks the WAL checkpoint (${first.checkpointed} of ${first.log} frames copied; ${state})`,
+			];
 		if (needsVacuum) {
 			rw.exec('VACUUM;');
-			// In WAL mode, VACUUM leaves a full-sized WAL until checkpointed again.
-			rw.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+			const second = checkpoint();
+			if (checkpointBlocked(second))
+				return [
+					`statev2.sqlite: VACUUM ran, but a reader that opened during it blocks the checkpoint (${second.checkpointed} of ${second.log} frames copied), so it takes ${human(totalBytes())} instead of ${human(before)} until its next checkpoint`,
+				];
 		}
-	} catch (error) {
-		if (isBusyError(error)) return ['statev2.sqlite: skipped (database is busy)'];
-		throw error;
 	} finally {
 		rw.close();
 	}
-
-	const afterDbBytes = statSync(dbPath).size;
-	const afterWalBytes = existsSync(walPath) ? statSync(walPath).size : 0;
-	const beforeTotal = dbBytes + walBytes;
-	const afterTotal = afterDbBytes + afterWalBytes;
-	const reclaimed = Math.max(0, beforeTotal - afterTotal);
+	const after = totalBytes();
 	return [
-		`statev2.sqlite: ${needsVacuum ? 'compacted' : 'checkpointed WAL'} ${human(beforeTotal)} → ${human(afterTotal)} (${human(reclaimed)} reclaimed)`,
+		`statev2.sqlite: ${needsVacuum ? 'compacted' : 'checkpointed WAL'} ${human(before)} → ${human(after)} (${human(Math.max(0, before - after))} reclaimed)`,
 	];
 }
 

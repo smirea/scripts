@@ -108,16 +108,12 @@ test('stale T3 userdata pruning deletes old browser artifacts, antigravity-tmp r
 	expect(existsSync(attachment)).toBe(true);
 });
 
-test('T3 database compaction skips VACUUM while runs are active or free disk is under 2x DB size, and compacts freelist pages and WAL when idle', () => {
+function bloatedDatabase() {
 	const root = tempDir('t3-db-compact-test-');
 	const dbPath = join(root, 'statev2.sqlite');
 	const db = new Database(dbPath);
 	db.exec('PRAGMA journal_mode = WAL;');
-	db.exec(`
-		CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT);
-		CREATE TABLE blobs (id INTEGER PRIMARY KEY, data TEXT);
-	`);
-	db.query('INSERT INTO orchestration_v2_projection_runs VALUES (?, ?)').run('t1', 'running');
+	db.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, data TEXT);');
 	const insert = db.query('INSERT INTO blobs (data) VALUES (?)');
 	const chunk = 'a'.repeat(4000);
 	db.transaction(() => {
@@ -126,52 +122,57 @@ test('T3 database compaction skips VACUUM while runs are active or free disk is 
 	db.exec('DELETE FROM blobs WHERE id > 20;');
 	db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
 	db.close();
+	return dbPath;
+}
 
+const totalSize = (dbPath: string) =>
+	['', '-wal', '-shm'].reduce(
+		(sum, suffix) => sum + (existsSync(dbPath + suffix) ? statSync(dbPath + suffix).size : 0),
+		0,
+	);
+
+test('T3 database compaction skips VACUUM while another process has the DB open or free disk is under 2x DB size, and compacts freelist pages and WAL otherwise', () => {
+	const dbPath = bloatedDatabase();
 	const bloatedSize = statSync(dbPath).size;
 	expect(bloatedSize).toBeGreaterThan(500_000);
+	const base = { dbPath, minReclaimBytes: 100_000, minFreeFloorBytes: 0, otherHolders: () => [] };
 
-	// Active run blocks compaction.
-	compactT3Database({
-		dbPath,
-		minReclaimBytes: 100_000,
-		minFreeFloorBytes: 0,
-		freeSpace: () => bloatedSize * 10,
-	});
+	compactT3Database({ ...base, otherHolders: () => ['T3 Code (pid 1)'], freeSpace: () => bloatedSize * 10 });
 	expect(statSync(dbPath).size).toBe(bloatedSize);
 
-	// Mark runs completed so the DB is idle.
-	const idleDb = new Database(dbPath);
-	idleDb.exec("UPDATE orchestration_v2_projection_runs SET status = 'completed';");
-	idleDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-	idleDb.close();
-
-	// Low free disk (< 2x DB size) blocks VACUUM.
-	compactT3Database({
-		dbPath,
-		minReclaimBytes: 100_000,
-		minFreeFloorBytes: 0,
-		freeSpace: () => bloatedSize * 1.5,
-	});
+	compactT3Database({ ...base, freeSpace: () => bloatedSize * 1.5 });
 	expect(statSync(dbPath).size).toBe(bloatedSize);
 
-	// Dry run leaves DB unchanged.
-	compactT3Database({
-		dbPath,
-		dryRun: true,
-		minReclaimBytes: 100_000,
-		minFreeFloorBytes: 0,
-		freeSpace: () => bloatedSize * 10,
-	});
+	compactT3Database({ ...base, dryRun: true, freeSpace: () => bloatedSize * 10 });
 	expect(statSync(dbPath).size).toBe(bloatedSize);
 
-	// Idle + enough disk compacts freelist pages and truncates WAL.
-	compactT3Database({
-		dbPath,
-		minReclaimBytes: 100_000,
-		minFreeFloorBytes: 0,
-		freeSpace: () => bloatedSize * 10,
-	});
+	compactT3Database({ ...base, freeSpace: () => bloatedSize * 10 });
 	expect(statSync(dbPath).size).toBeLessThan(bloatedSize / 2);
 	const walPath = `${dbPath}-wal`;
 	expect(existsSync(walPath) ? statSync(walPath).size : 0).toBe(0);
+});
+
+test('T3 database compaction never VACUUMs when a reader blocks the WAL checkpoint, so it cannot grow the database', () => {
+	const dbPath = bloatedDatabase();
+	const writer = new Database(dbPath);
+	writer.exec('INSERT INTO blobs (data) VALUES (1);');
+	const reader = new Database(dbPath, { readonly: true });
+	reader.exec('BEGIN;');
+	reader.query('SELECT COUNT(*) FROM blobs').get();
+	const before = totalSize(dbPath);
+	try {
+		compactT3Database({
+			dbPath,
+			minReclaimBytes: 100_000,
+			minFreeFloorBytes: 0,
+			freeSpace: () => before * 10,
+			otherHolders: () => [],
+			busyTimeoutMs: 0,
+		});
+		expect(totalSize(dbPath)).toBeLessThanOrEqual(before);
+	} finally {
+		reader.exec('COMMIT;');
+		reader.close();
+		writer.close();
+	}
 });
