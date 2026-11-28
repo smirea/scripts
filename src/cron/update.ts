@@ -114,7 +114,7 @@ function blockedCasks(tokens: string[]): Map<string, string> {
 	const { casks } = JSON.parse(run(['brew', 'info', '--cask', '--json=v2', ...tokens], { env: BREW_ENV })) as {
 		casks: { token: string; artifacts: Record<string, unknown>[] }[];
 	};
-	const passwordless = canSudo(['/usr/bin/true']);
+	const passwordless = canSudo('anything');
 	for (const { token, artifacts } of casks) {
 		// The upgrade first moves the installed app aside, and stops when someone deleted it by hand.
 		const missingApp = artifacts
