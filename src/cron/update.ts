@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { run } from '../utils/shell';
-import { exec, type Step } from './steps';
+import { canSudo, exec, needsPerson, type Step, sudoRule } from './steps';
 
 const home = homedir();
 const BREW_ENV = { HOMEBREW_NO_AUTO_UPDATE: '1', HOMEBREW_NO_ENV_HINTS: '1', HOMEBREW_NO_INSTALL_CLEANUP: '1' };
@@ -59,7 +59,7 @@ export const UPDATE_STEPS: Step[] = [
 	},
 	{ name: 'codex app', action: codexApp },
 	{ name: 'uv tools', action: dryRun => exec(['uv', 'tool', 'upgrade', '--all'], dryRun) },
-	{ name: 'app store', action: dryRun => exec(['mas', 'upgrade'], dryRun) },
+	{ name: 'app store', action: appStore },
 	{ name: 'skills and plugins', action: dryRun => exec([SKILLS_SETUP, ...(dryRun ? ['--dry-run'] : [])], false) },
 ];
 
@@ -88,19 +88,26 @@ const tailscaleStatus = () =>
 		Self?: { ExitNodeOption?: boolean };
 	};
 
+const installedVersion = () => run(['/opt/homebrew/bin/tailscale', 'version']).split('\n')[0]!;
+
 // The daemon keeps running the old binary until it restarts, and this Mac is an exit node, so it has to come back.
 function tailscale(dryRun: boolean): string[] {
-	const check = Bun.spawnSync(['sudo', '-n', '-l', '/bin/launchctl', 'kickstart', '-k', TAILSCALE_SERVICE]);
-	if (check.exitCode !== 0)
-		throw new Error(
-			`Restarting tailscale needs a passwordless sudo rule for \`/bin/launchctl kickstart -k ${TAILSCALE_SERVICE}\` (add it with \`sudo visudo -f /etc/sudoers.d/tailscale\`).`,
-		);
+	if (!run(['brew', 'list', '--formula', '--versions', 'tailscale'], { allowFail: true, env: BREW_ENV }))
+		return ['the tailscale formula is not installed; a Tailscale.app install updates itself'];
 	const running = tailscaleStatus().Version.split('-t')[0]!;
-	exec(['brew', 'upgrade', '--formula', 'tailscale'], dryRun, BREW_ENV);
-	if (dryRun) return [];
-	const installed = run(['/opt/homebrew/bin/tailscale', 'version']).split('\n')[0]!;
-	if (installed === running) return [`tailscale already running ${installed}`];
-	run(['sudo', '-n', '/bin/launchctl', 'kickstart', '-k', TAILSCALE_SERVICE]);
+	const outdated = run(['brew', 'outdated', '--formula', '--quiet', 'tailscale'], { allowFail: true, env: BREW_ENV });
+	if (!outdated && installedVersion() === running) return [`tailscale ${running} is current`];
+	const restart = ['/bin/launchctl', 'kickstart', '-k', TAILSCALE_SERVICE];
+	if (!canSudo(restart)) {
+		needsPerson(
+			`tailscale ${running} needs ${outdated ? 'an upgrade and ' : ''}a daemon restart, which needs a passwordless sudo rule; run \`${sudoRule('tailscale', restart.join(' '))}\``,
+		);
+		return [];
+	}
+	if (outdated) exec(['brew', 'upgrade', '--formula', 'tailscale'], dryRun, BREW_ENV);
+	if (dryRun) return [`would restart tailscale ${running}`];
+	const installed = installedVersion();
+	run(['sudo', '-n', ...restart]);
 	for (let attempt = 0; attempt < 30; attempt++) {
 		Bun.sleepSync(2000);
 		try {
@@ -110,6 +117,25 @@ function tailscale(dryRun: boolean): string[] {
 		} catch {}
 	}
 	throw new Error(`tailscale ${installed} did not come back as an exit node within a minute of restarting`);
+}
+
+// `mas upgrade` needs root and runs `sudo` itself when it lacks it, which fails without a terminal for the password.
+function appStore(dryRun: boolean): string[] {
+	const mas = Bun.which('mas');
+	if (!mas) throw new Error('`mas` is not on PATH; install it with `brew install mas`, then rerun `cron install`.');
+	const outdated = run([mas, 'outdated'])
+		.split('\n')
+		.filter(Boolean)
+		.map(line => /^\s*\d+\s+(.+?)\s+\(/.exec(line)?.[1] ?? line.trim());
+	if (!outdated.length) return ['App Store apps are current'];
+	if (!canSudo([mas, 'upgrade'])) {
+		needsPerson(
+			`${outdated.join(', ')} ${outdated.length === 1 ? 'waits' : 'wait'} for \`mas upgrade\`, which needs root; run \`mas upgrade\` in a terminal, or let cron run it with \`${sudoRule('mas', `${mas} upgrade`)}\``,
+		);
+		return [];
+	}
+	exec(['sudo', '-n', mas, 'upgrade'], dryRun);
+	return [];
 }
 
 // The app updates itself through Sparkle, which only checks while the app runs.

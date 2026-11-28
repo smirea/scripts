@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { CLEANUP_STEPS } from './cron/cleanup';
-import { freeBytes, human, LOG_FILE, runSteps, STATE_DIR } from './cron/steps';
+import { freeBytes, human, LOG_FILE, printHandoffs, runSteps, STATE_DIR } from './cron/steps';
 import { UPDATE_STEPS } from './cron/update';
 import { run } from './utils/shell';
 
@@ -32,7 +32,7 @@ const atOption = {
 
 await createScript('cron')
 	.usage(
-		"$0 <command>\n\nThis Mac's nightly maintenance. `cleanup` removes T3 worktrees no open thread uses (with their simulators), deletes repo and idle-worktree DerivedData/.build caches untouched for a day, prunes the home-mac repo containers, caps logs, deletes /tmp entries and Xcode DerivedData untouched for a day, deletes Playwright browsers no install uses, empties the Trash, prunes stale T3 logs/artifacts and compacts statev2.sqlite when idle, weekly prunes the pnpm and bun caches, and reclaims idle worktree caches if free disk stays under 25 GB. `update` upgrades Homebrew (then empties its download cache), Tailscale, bun and its globals, npm and pnpm, the agent CLIs, the Codex app, uv tools, App Store apps, and the ai-files skills and plugins. `run` does both; `install` schedules it daily at 03:14, and 10 minutes after login when the last run is over 24 hours old.",
+		"$0 <command>\n\nThis Mac's nightly maintenance. `cleanup` removes T3 worktrees no open thread uses (with their simulators), deletes repo and idle-worktree DerivedData/.build caches untouched for a day, prunes the home-mac repo containers, caps logs, deletes /tmp entries and Xcode DerivedData untouched for a day, deletes Playwright browsers no install uses, empties the Trash, prunes stale T3 logs/artifacts and compacts statev2.sqlite while T3 Code is closed, weekly prunes the pnpm and bun caches, and reclaims idle worktree caches if free disk stays under 25 GB. `update` upgrades Homebrew (then empties its download cache), Tailscale, bun and its globals, npm and pnpm, the agent CLIs, the Codex app, uv tools, App Store apps, and the ai-files skills and plugins. `run` does both, then lists what needs a person (a permission or password cron lacks) with the exact fix; `install` schedules it daily at 03:14, and 10 minutes after login when the last run is over 24 hours old.",
 	)
 	.command(
 		'run',
@@ -92,6 +92,7 @@ function finish(failed: string[], dryRun: boolean, stamp: boolean) {
 		mkdirSync(STATE_DIR, { recursive: true });
 		writeFileSync(STAMP, new Date().toISOString());
 	}
+	printHandoffs();
 	if (failed.length) throw new Error(`Failed steps: ${failed.join(', ')}. Their errors are above.`);
 }
 
