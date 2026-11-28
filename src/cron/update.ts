@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -90,6 +90,20 @@ function homebrew(dryRun: boolean): string[] {
 	return formulae.filter(name => HELD[name]).map(name => `held ${name}: ${HELD[name]}`);
 }
 
+/** A path brew can only replace as root: someone else owns it, or its directory is not writable. */
+function needsRoot(target: string): boolean {
+	const stat = lstatSync(target, { throwIfNoEntry: false });
+	if (stat && stat.uid !== process.getuid!()) return true;
+	const dir = path.dirname(target);
+	if (!existsSync(dir)) return false;
+	try {
+		accessSync(dir, constants.W_OK);
+		return false;
+	} catch {
+		return true;
+	}
+}
+
 /**
  * Outdated casks `brew upgrade` would fail on, with the fix for each. One failed cask makes the whole command exit 1,
  * so these are left out and the rest still upgrade.
@@ -100,22 +114,33 @@ function blockedCasks(tokens: string[]): Map<string, string> {
 	const { casks } = JSON.parse(run(['brew', 'info', '--cask', '--json=v2', ...tokens], { env: BREW_ENV })) as {
 		casks: { token: string; artifacts: Record<string, unknown>[] }[];
 	};
-	const passwordless = canSudo(['/usr/sbin/installer']);
+	const passwordless = canSudo(['/usr/bin/true']);
 	for (const { token, artifacts } of casks) {
 		// The upgrade first moves the installed app aside, and stops when someone deleted it by hand.
 		const missingApp = artifacts
 			.filter(artifact => 'app' in artifact && typeof artifact.target === 'string')
 			.map(artifact => artifact.target as string)
 			.find(target => !existsSync(target));
-		if (missingApp)
+		if (missingApp) {
 			blocked.set(
 				token,
 				`cask ${token} can't upgrade because ${missingApp} is gone; run \`brew reinstall --cask ${token}\`, or \`brew uninstall --cask --force ${token}\` if you deleted it on purpose`,
 			);
-		else if (!passwordless && artifacts.some(artifact => 'pkg' in artifact || 'installer' in artifact))
+			continue;
+		}
+		if (passwordless) continue;
+		// brew asks sudo for these mid-upgrade, after it has already moved the app aside, and then never moves it back.
+		const reason = artifacts.some(artifact => 'pkg' in artifact || 'installer' in artifact)
+			? 'its .pkg installer'
+			: artifacts
+					.map(artifact => artifact.target)
+					.filter(target => typeof target === 'string')
+					.filter(needsRoot)
+					.map(target => `replacing ${target}`)[0];
+		if (reason)
 			blocked.set(
 				token,
-				`cask ${token} installs a .pkg, which asks for your password; run \`brew upgrade --cask ${token}\` in a terminal`,
+				`cask ${token} needs your password for ${reason}; run \`brew upgrade --cask ${token}\` in a terminal`,
 			);
 	}
 	return blocked;
