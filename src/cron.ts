@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { CLEANUP_STEPS } from './cron/cleanup';
-import { freeBytes, human, LOG_FILE, printHandoffs, runSteps, STATE_DIR } from './cron/steps';
+import { freeBytes, human, LOG_FILE, printHandoffs, runSteps, STATE_DIR, type Step } from './cron/steps';
 import { UPDATE_STEPS } from './cron/update';
 import { run } from './utils/shell';
 
@@ -23,6 +23,13 @@ const dryRunOption = {
 	default: false,
 	describe: 'print what it would do, change nothing',
 } as const;
+const stepOption = (steps: { name: string }[]) =>
+	({
+		type: 'string',
+		array: true,
+		choices: steps.map(step => step.name),
+		describe: 'run only this step (repeatable), such as `--step homebrew`; quote names with spaces',
+	}) as const;
 const atOption = {
 	type: 'string',
 	default: '03:14',
@@ -46,23 +53,29 @@ await createScript('cron')
 					describe:
 						'how launchd calls it: run now inside the --at window, otherwise wait 10 minutes and run only when the last run is over 24 hours old',
 				})
-				.option('at', atOption),
+				.option('at', atOption)
+				.option('step', stepOption([...CLEANUP_STEPS, ...UPDATE_STEPS])),
 		async argv => {
 			if (argv.scheduled && !(await dueNow(parseTime(argv.at)))) return;
-			finish([...cleanup(argv.dryRun), ...runSteps('update', UPDATE_STEPS, argv.dryRun)], argv.dryRun, true);
+			const only = argv.step;
+			finish(
+				[...cleanup(argv.dryRun, only), ...runSteps('update', select(UPDATE_STEPS, only), argv.dryRun)],
+				argv.dryRun,
+				!only,
+			);
 		},
 	)
 	.command(
 		'cleanup',
 		'Only clean up',
-		y => y.option('dry-run', dryRunOption),
-		argv => finish(cleanup(argv.dryRun), argv.dryRun, false),
+		y => y.option('dry-run', dryRunOption).option('step', stepOption(CLEANUP_STEPS)),
+		argv => finish(cleanup(argv.dryRun, argv.step), argv.dryRun, false),
 	)
 	.command(
 		'update',
 		'Only update',
-		y => y.option('dry-run', dryRunOption),
-		argv => finish(runSteps('update', UPDATE_STEPS, argv.dryRun), argv.dryRun, false),
+		y => y.option('dry-run', dryRunOption).option('step', stepOption(UPDATE_STEPS)),
+		argv => finish(runSteps('update', select(UPDATE_STEPS, argv.step), argv.dryRun), argv.dryRun, false),
 	)
 	.command(
 		'install',
@@ -79,9 +92,15 @@ await createScript('cron')
 	.demandCommand(1)
 	.parseAsync();
 
-function cleanup(dryRun: boolean): string[] {
+function select(steps: Step[], only: string[] | undefined) {
+	return only ? steps.filter(step => only.includes(step.name)) : steps;
+}
+
+function cleanup(dryRun: boolean, only?: string[]): string[] {
+	const steps = select(CLEANUP_STEPS, only);
+	if (!steps.length) return [];
 	const before = freeBytes();
-	const failed = runSteps('cleanup', CLEANUP_STEPS, dryRun);
+	const failed = runSteps('cleanup', steps, dryRun);
 	const after = freeBytes();
 	console.log(`\n${human(after)} free (${human(after - before)} reclaimed)`);
 	return failed;
