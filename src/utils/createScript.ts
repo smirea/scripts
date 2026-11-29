@@ -241,7 +241,8 @@ export const disk = new (class Disk {
   prettyPath(p: string) {
     if (p === this.root) return ".";
     if (p.startsWith(this.root)) return p.slice(this.root.length + 1);
-    if (p.startsWith(process.env.HOME!)) return "~/" + p.slice(process.env.HOME!.length + 1);
+    if (process.env.HOME && p.startsWith(process.env.HOME))
+      return "~/" + p.slice(process.env.HOME.length + 1);
     return p;
   }
 
@@ -284,7 +285,7 @@ export const disk = new (class Disk {
   }
 
   writeJsonFile(path: MaybeRelativePath, content: Record<string, any>) {
-    this.writeFile(this.getAbsolutePath(path), JSON.stringify(content, null, 4));
+    this.writeFile(this.getAbsolutePath(path), JSON.stringify(content, null, 2) + "\n");
   }
 
   updateJsonFile(
@@ -296,7 +297,7 @@ export const disk = new (class Disk {
     this.log("update file", this.prettyPath(fullPath));
     const data = JSON.parse(fs.readFileSync(fullPath, "utf-8"));
     const updated = update(data as Record<string, any>);
-    fs.writeFileSync(fullPath, JSON.stringify(updated, null, 4), "utf-8");
+    fs.writeFileSync(fullPath, JSON.stringify(updated, null, 2) + "\n", "utf-8");
   }
 
   gitAddTouchedPaths({ reset = false, commit = "" } = {}) {

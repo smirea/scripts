@@ -173,6 +173,12 @@ export const SCRIPT_COMMANDS = [
     description:
       "Run nightly Mac cleanup (worktrees, containers, caches, Trash) and tool/CLI/skill updates.",
   },
+  {
+    name: "setup-new-app",
+    source: "src/setup-new-app/index.ts",
+    description:
+      "Scaffold a new app or repository under ~/code from shared Bun, Svelte 5, WXT, or Swift templates.",
+  },
 ] as const satisfies ScriptCommand[];
 
 export function findScriptCommand(name: string): ScriptCommand | undefined {
