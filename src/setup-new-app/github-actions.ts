@@ -364,8 +364,40 @@ function waitFor(check: () => boolean, seconds: number) {
 }
 
 /**
- * Runs after the GitHub repository exists and before the first push, so the first CI run already has its secrets and
- * npm already trusts the release workflow. Returns the steps left for a person.
+ * Creates the npm package and trusts the release workflow, before the GitHub repository exists, so a 2FA prompt that
+ * nobody approves stops the run before it leaves a repository behind. npm only checks the repository name.
+ */
+export function prepareNpm(plan: ActionPlan) {
+  if (!plan.npm) return;
+  const { name } = plan.npm;
+  // npm asks for 2FA in the browser only on a terminal; without one it fails with EOTP. A pseudo-terminal lets an
+  // agent's run print the approval link and wait for it like a person's run does.
+  const npm = (args: string) =>
+    cmd(process.stdin.isTTY ? `npm ${args}` : `script -q /dev/null npm ${args}`, {
+      stdio: process.stdin.isTTY ? "inherit" : ["ignore", "inherit", "inherit"],
+    });
+  if (!probe(["npm", "whoami"]).ok) npm("login");
+  if (!plan.npm.exists) {
+    // Trusted publishing can only be configured for a package that exists, so a placeholder creates it.
+    npm("publish --access public");
+    if (!waitFor(() => probe(["npm", "view", `${name}@0.0.0`, "version"]).ok, 300))
+      throw new Error(
+        `npm never listed ${name}@0.0.0. Check https://www.npmjs.com/package/${name}, then rerun the npm steps by hand.`,
+      );
+    npm(
+      `deprecate ${shellQuote(`${name}@0.0.0`)} ${shellQuote("Placeholder that created the package; install a later version.")}`,
+    );
+  }
+  if (!probe(["npm", "trust", "list", name]).stdout.includes(plan.repository))
+    npm(
+      `trust github ${shellQuote(name)} --file release.yml --repo ${shellQuote(plan.repository)} --allow-publish --yes`,
+    );
+  npm(`access set mfa=publish ${shellQuote(name)}`);
+}
+
+/**
+ * Runs after the GitHub repository exists and before the first push, so the first CI run already has its secrets.
+ * Returns the steps left for a person.
  */
 export function connectGithubActions(
   plan: ActionPlan,
@@ -386,27 +418,6 @@ export function connectGithubActions(
       cmd(`env-manager env create prod${hasAppEnv ? " --set APP_ENV=production" : ""}`);
     }
     cmd("env-manager sync github prod");
-  }
-
-  if (plan.npm) {
-    const { name } = plan.npm;
-    if (!probe(["npm", "whoami"]).ok) cmd("npm login");
-    if (!plan.npm.exists) {
-      // Trusted publishing can only be configured for a package that exists, so a placeholder creates it.
-      cmd("npm publish --access public");
-      if (!waitFor(() => probe(["npm", "view", `${name}@0.0.0`, "version"]).ok, 300))
-        throw new Error(
-          `npm never listed ${name}@0.0.0. Check https://www.npmjs.com/package/${name}, then rerun the npm steps by hand.`,
-        );
-      cmd(
-        `npm deprecate ${shellQuote(`${name}@0.0.0`)} ${shellQuote("Placeholder that created the package; install a later version.")}`,
-      );
-    }
-    if (!probe(["npm", "trust", "list", name]).stdout.includes(plan.repository))
-      cmd(
-        `npm trust github ${shellQuote(name)} --file release.yml --repo ${shellQuote(plan.repository)} --allow-publish --yes`,
-      );
-    cmd(`npm access set mfa=publish ${shellQuote(name)}`);
   }
 
   if (plan.testflight) {
@@ -442,7 +453,7 @@ export function describeAfterPush(plan: ActionPlan) {
     );
   if (plan.cloudflare)
     lines.push(`Cloudflare: CI deploys to https://${plan.cloudflare.domain} once it passes.`);
-  if (plan.testflight)
+  if (plan.testflight?.appExists)
     lines.push(
       `TestFlight: the push uploads a build after a ten-minute debounce; \`app-store-connect builds ${plan.testflight.bundleId}\` shows it.`,
     );

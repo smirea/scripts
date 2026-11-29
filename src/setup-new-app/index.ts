@@ -18,6 +18,7 @@ import {
   type GithubAction,
   githubActions,
   planGithubActions,
+  prepareNpm,
   scaffoldGithubActions,
   testflightBuildSettings,
 } from "./github-actions";
@@ -607,7 +608,8 @@ function scaffoldApp(args: ScaffoldArgs) {
         const additions = envAdditions(plan, false);
         disk.writeFile(
           ".env",
-          `# env-manager: ${args.name}\n${additions.header}\n\n${additions.body}\n`,
+          // Only `run` and `sync` read these values, so nothing generates a reader for them.
+          `# env-manager: ${args.name}\n# env-manager format: ts\n# env-manager generate: none\n${additions.header}\n\n${additions.body}\n`,
         );
         disk.writeFile(
           ".gitignore",
@@ -686,7 +688,8 @@ function scaffoldApp(args: ScaffoldArgs) {
     scaffoldTooling();
   }
   if (hasEnv) {
-    cmd("env-manager init --local");
+    // `init --local` would write local:true, which keeps a project that deploys out of storage.
+    if (!plan?.secrets.length) cmd("env-manager init --local");
     cmd("env-manager gen --local");
   }
   if (hasCi) scaffoldGithub(args, branch, hasBunScaffold, hasClientServer, clientServerNetwork);
@@ -720,6 +723,7 @@ function scaffoldApp(args: ScaffoldArgs) {
   cmd("git add -A");
   cmd('git commit -m "initial setup with setup-new-app"');
   if (args.repo !== "none") {
+    if (plan) prepareNpm(plan);
     if (existingRepo) {
       cmd(`git remote add origin ${shellQuote(existingRepo.sshUrl)}`);
     } else {
