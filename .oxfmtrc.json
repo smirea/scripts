@@ -1,25 +1,20 @@
 {
-	"$schema": "./node_modules/oxfmt/configuration_schema.json",
-	"ignorePatterns": [
-		"node_modules",
-		".build",
-		".swiftpm",
-		"DerivedData",
-		"dist",
-		"build",
-		"generated",
-		"**/generated",
-		"**/*.generated.ts",
-		"**/*.gen.ts",
-		"**/env.ts",
-		"**/worker-configuration.d.ts",
-		".github/workflows/deploy-email-save.yml"
-	],
-	"printWidth": 120,
-	"useTabs": true,
-	"semi": true,
-	"singleQuote": true,
-	"trailingComma": "all",
-	"arrowParens": "avoid",
-	"jsxSingleQuote": true
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "svelte": true,
+  "ignorePatterns": [
+    "node_modules",
+    ".build",
+    ".swiftpm",
+    "DerivedData",
+    "dist",
+    "build",
+    "out",
+    "generated",
+    "**/generated",
+    "**/*.generated.ts",
+    "**/*.gen.ts",
+    "**/env.ts",
+    "**/worker-configuration.d.ts",
+    ".github/workflows/deploy-email-save.yml"
+  ]
 }
