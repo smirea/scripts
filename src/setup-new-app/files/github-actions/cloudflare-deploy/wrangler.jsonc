@@ -1,0 +1,18 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "__WORKER_NAME__",
+  "main": "apps/server/src/worker.ts",
+  "compatibility_date": "__COMPATIBILITY_DATE__",
+  "compatibility_flags": ["nodejs_compat"],
+  "routes": [{ "pattern": "__DOMAIN__", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  // The Worker runs only for the API; every other path is the UI build, with index.html for client routes.
+  "assets": {
+    "directory": "apps/ui/build",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"],
+  },
+  "vars": { "APP_ENV": "production" },
+  "observability": { "enabled": true },
+}

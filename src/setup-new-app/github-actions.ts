@@ -1,0 +1,450 @@
+import { cmd, disk } from "../utils/createScript";
+
+import fs from "node:fs";
+import path from "node:path";
+
+import { textBlock } from "../utils/textBlock";
+
+export const githubActions = ["npm-publish", "testflight", "cloudflare-deploy"] as const;
+export type GithubAction = (typeof githubActions)[number];
+
+const appleTeamId = "FNYFHG5SV7";
+const npmScope = "@stefan.inc";
+const cloudflareZone = "stf.lol";
+const licenseHolder = "Stefan Mirea";
+
+const supportedTypes: Record<GithubAction, readonly string[]> = {
+  "npm-publish": ["node"],
+  testflight: ["swift", "monorepo-swift"],
+  "cloudflare-deploy": ["client-server", "monorepo-swift"],
+};
+
+// Shared with the owner's other apps through env-manager's global defaults, never typed in per project.
+const repositorySecrets: Partial<Record<GithubAction, { names: string[]; comment: string }>> = {
+  "cloudflare-deploy": {
+    names: ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"],
+    comment: "Deploy credentials for the deploy job and `bun run deploy`. Never Worker bindings.",
+  },
+  testflight: {
+    names: ["ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_PRIVATE_KEY_B64"],
+    comment:
+      "App Store Connect team API key for scripts/archive. ASC_PRIVATE_KEY_B64 is AuthKey_<id>.p8 base64 on one line.",
+  },
+};
+
+export function bundleIdFor(name: string) {
+  return `com.stefan.${name.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
+}
+
+function probe(args: string[], cwd?: string) {
+  const result = Bun.spawnSync(args, { cwd, stdout: "pipe", stderr: "pipe" });
+  return { ok: result.exitCode === 0, stdout: result.stdout.toString().trim() };
+}
+
+const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+
+export interface ActionPlan {
+  actions: GithubAction[];
+  name: string;
+  type: string;
+  branch: string;
+  repository: string;
+  secrets: string[];
+  npm?: { name: string; exists: boolean };
+  cloudflare?: { domain: string; worker: string };
+  testflight?: { bundleId: string; swiftDirectory: string; appExists: boolean };
+}
+
+/**
+ * Everything that can rule a run out is checked here, before anything is written: an action the scaffold type cannot
+ * use, a shared secret missing from env-manager, or an npm name someone already holds.
+ */
+export function planGithubActions(options: {
+  actions: GithubAction[];
+  name: string;
+  type: string;
+  repo: string;
+  branch: string;
+  owner?: string;
+  overwrite: boolean;
+  npmName?: string;
+  domain?: string;
+}): ActionPlan | undefined {
+  const actions = [...new Set(options.actions)];
+  if (!actions.length) return;
+  for (const action of actions) {
+    if (!supportedTypes[action].includes(options.type))
+      throw new Error(
+        `--github-actions ${action} needs --type ${supportedTypes[action].join(" or ")}, not ${options.type}`,
+      );
+  }
+  if (options.repo === "none")
+    throw new Error("--github-actions needs a GitHub repo; drop --repo none");
+
+  const owner = options.owner ?? probe(["gh", "api", "user", "--jq", ".login"]).stdout;
+  if (!owner) throw new Error("Cannot read the GitHub user. Run gh auth login, then retry.");
+
+  const secrets = actions.flatMap((action) => repositorySecrets[action]?.names ?? []);
+  const missing = secrets.filter((secret) => !probe(["env-manager", "global", "get", secret]).ok);
+  if (missing.length)
+    throw new Error(
+      [
+        `env-manager's global defaults lack ${missing.join(", ")}, which --github-actions copies into the new project.`,
+        "Copy them from a project that has them, for example:",
+        `  cd ~/code/velocipod && env-manager run --env prod --only ${missing.join(",")} -- bash -c 'for n in ${missing.join(" ")}; do env-manager global set "$n" "\${!n}"; done'`,
+      ].join("\n"),
+    );
+
+  const plan: ActionPlan = {
+    actions,
+    name: options.name,
+    type: options.type,
+    branch: options.branch,
+    repository: `${owner}/${options.name}`,
+    secrets,
+  };
+
+  if (actions.includes("npm-publish")) {
+    const name = options.npmName ?? `${npmScope}/${options.name}`;
+    if (!/^(@[a-z0-9][a-z0-9-._]*\/)?[a-z0-9][a-z0-9-._]*$/.test(name))
+      throw new Error(`"${name}" is not a valid npm package name. Pass --npm-name.`);
+    const exists = probe(["npm", "view", name, "name"]).ok;
+    if (exists && !options.overwrite)
+      throw new Error(`${name} already exists on npm. Pass --npm-name with a free name.`);
+    plan.npm = { name, exists };
+  }
+  if (actions.includes("cloudflare-deploy")) {
+    const worker = options.name.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+    plan.cloudflare = { domain: options.domain ?? `${worker}.${cloudflareZone}`, worker };
+  }
+  if (actions.includes("testflight")) {
+    const bundleId = bundleIdFor(options.name);
+    const apps = probe(["app-store-connect", "apps"]);
+    if (!apps.ok) throw new Error("app-store-connect apps failed. Run it to see why, then retry.");
+    plan.testflight = {
+      bundleId,
+      swiftDirectory: options.type === "monorepo-swift" ? "app-ios" : ".",
+      appExists: apps.stdout.split(/\s+/).includes(bundleId),
+    };
+  }
+  return plan;
+}
+
+export function describePlan(plan: ActionPlan) {
+  const lines: string[] = [];
+  if (plan.secrets.length)
+    lines.push(
+      `env-manager: store prod from global defaults and push ${plan.secrets.join(", ")} to ${plan.repository}'s secrets`,
+    );
+  if (plan.npm)
+    lines.push(
+      plan.npm.exists
+        ? `npm: ${plan.npm.name} exists; trust ${plan.repository}'s release.yml`
+        : `npm: publish ${plan.npm.name}@0.0.0 as a placeholder, trust ${plan.repository}'s release.yml, disallow tokens; CI then publishes 0.1.0`,
+    );
+  if (plan.cloudflare)
+    lines.push(
+      `Cloudflare: CI deploys Worker ${plan.cloudflare.worker} to https://${plan.cloudflare.domain}`,
+    );
+  if (plan.testflight)
+    lines.push(
+      `TestFlight: register ${plan.testflight.bundleId}, ${plan.testflight.appExists ? "app record exists" : "wait for you to create the app record"}, create the internal "me" group`,
+    );
+  return lines;
+}
+
+/** The `.env` lines the actions add: the sync selection for the header and a section no target receives. */
+export function envAdditions(plan: ActionPlan | undefined, monorepo: boolean) {
+  const sections = (plan?.actions ?? []).flatMap((action) => {
+    const secrets = repositorySecrets[action];
+    return secrets
+      ? [`# ${secrets.comment}`, ...secrets.names.map((n) => `${n}= # {optional string}`)]
+      : [];
+  });
+  if (!sections.length) return { header: "", body: "" };
+  return {
+    header: `# env-manager sync.github: ${plan!.secrets.join(",")}`,
+    body: (monorepo ? "# env-manager targets: none\n" : "") + sections.join("\n"),
+  };
+}
+
+const assetFilePath = (file: string) => path.join(import.meta.dir, "files", "github-actions", file);
+const template = (file: string) => fs.readFileSync(assetFilePath(file), "utf8");
+const indent = (content: string, spaces: number) =>
+  content
+    .split("\n")
+    .map((line) => (line ? " ".repeat(spaces) + line : line))
+    .join("\n");
+
+function appendFile(file: string, content: string) {
+  disk.writeFile(file, fs.readFileSync(disk.getAbsolutePath(file), "utf8") + content);
+}
+
+/** The build settings an App Store upload needs, for the pbxproj's __TESTFLIGHT_BUILD_SETTINGS__. */
+export function testflightBuildSettings(plan: ActionPlan | undefined) {
+  return plan?.testflight
+    ? "ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;"
+    : "";
+}
+
+export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?: string }) {
+  const branch = JSON.stringify(plan.branch);
+  const fill = (content: string) =>
+    content
+      .replaceAll("__BRANCH__", branch)
+      .replaceAll("__BRANCH_NAME__", plan.branch)
+      .replaceAll("__PACKAGE__", plan.npm?.name ?? "")
+      .replaceAll("__DOMAIN__", plan.cloudflare?.domain ?? "")
+      .replaceAll("__BUNDLE_ID__", plan.testflight?.bundleId ?? "")
+      .replaceAll("__APP_NAME__", plan.name);
+  const ci = ".github/workflows/ci.yml";
+  const docs = (folder: string) => {
+    appendFile(".github/CI.md", "\n" + fill(template(`${folder}/CI.md`)));
+    appendFile("AGENTS.md", "\n" + fill(template(`${folder}/AGENTS.md`)));
+  };
+
+  if (plan.npm) {
+    disk.createDir(".github/scripts");
+    disk.createDir(".changeset");
+    disk.writeFile(".github/workflows/release.yml", fill(template("npm-publish/release.yml")));
+    for (const file of ["release.ts", "check-package.ts"])
+      disk.writeFile(`.github/scripts/${file}`, template(`npm-publish/${file}`));
+    disk.writeFile(".changeset/config.json", fill(template("npm-publish/changeset-config.json")));
+    // CI publishes this through trusted publishing on the first push, which also proves the trust works.
+    disk.writeFile(
+      ".changeset/initial-release.md",
+      `---\n${JSON.stringify(plan.npm.name)}: minor\n---\n\nFirst release.\n`,
+    );
+    disk.writeFile(
+      "LICENSE",
+      textBlock`
+        MIT License
+
+        Copyright (c) ${new Date().getFullYear()} ${licenseHolder}
+
+        Permission is hereby granted, free of charge, to any person obtaining a copy
+        of this software and associated documentation files (the "Software"), to deal
+        in the Software without restriction, including without limitation the rights
+        to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+        copies of the Software, and to permit persons to whom the Software is
+        furnished to do so, subject to the following conditions:
+
+        The above copyright notice and this permission notice shall be included in all
+        copies or substantial portions of the Software.
+
+        THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+        IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+        FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+        AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+        LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+        OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+        SOFTWARE.
+      ` + "\n",
+    );
+    disk.writeFile(
+      "src/index.ts",
+      `export function greet(name: string): string {\n  return \`Hello, \${name}!\`;\n}\n`,
+    );
+    disk.updateJsonFile("package.json", ({ private: _private, name: _name, ...data }) => ({
+      name: plan.npm!.name,
+      version: "0.0.0",
+      description: "",
+      license: "MIT",
+      repository: { type: "git", url: `git+https://github.com/${plan.repository}.git` },
+      homepage: `https://github.com/${plan.repository}#readme`,
+      files: ["src", "!src/**/*.test.ts"],
+      type: "module",
+      exports: { ".": "./src/index.ts", "./package.json": "./package.json" },
+      publishConfig: { access: "public" },
+      ...data,
+      scripts: { ...data.scripts, package: "bun .github/scripts/check-package.ts" },
+    }));
+    const workflow = fs.readFileSync(disk.getAbsolutePath(ci), "utf8");
+    disk.writeFile(
+      ci,
+      workflow.replace(
+        'task: ["lint:ci", typecheck, test, build]',
+        'task: ["lint:ci", typecheck, test, build, package]',
+      ) +
+        "\n" +
+        indent(template("npm-publish/changeset.yml"), 2),
+    );
+    docs("npm-publish");
+  }
+
+  if (plan.cloudflare) {
+    disk.copyFile({
+      from: assetFilePath("cloudflare-deploy/worker.ts"),
+      to: "apps/server/src/worker.ts",
+    });
+    const compatibilityDate = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
+    disk.writeFile(
+      "wrangler.jsonc",
+      template("cloudflare-deploy/wrangler.jsonc")
+        .replaceAll("__WORKER_NAME__", plan.cloudflare.worker)
+        .replaceAll("__COMPATIBILITY_DATE__", compatibilityDate)
+        .replaceAll("__DOMAIN__", plan.cloudflare.domain),
+    );
+    appendFile(".gitignore", "\n# Cloudflare\n.wrangler\n");
+    disk.updateJsonFile(".oxlintrc.json", (data) => ({
+      ...data,
+      ignorePatterns: [...data.ignorePatterns, ".wrangler"],
+    }));
+    disk.updateJsonFile("package.json", (data) => ({
+      ...data,
+      scripts: {
+        ...data.scripts,
+        deploy:
+          "bun run ui:build && env-manager run --env prod --only CLOUDFLARE_API_TOKEN,CLOUDFLARE_ACCOUNT_ID -- bunx wrangler deploy",
+        "secrets:github": "env-manager sync github prod",
+      },
+    }));
+    const needs = plan.type === "monorepo-swift" ? ["bun", "swift"] : ["bun"];
+    appendFile(
+      ci,
+      "\n" +
+        indent(
+          template("cloudflare-deploy/deploy.yml")
+            .replaceAll("__NEEDS__", needs.join(", "))
+            .replaceAll(
+              "__NEEDS_SUCCEEDED__",
+              needs.map((job) => `needs.${job}.result == 'success'`).join(" && "),
+            ),
+          2,
+        ),
+    );
+    docs("cloudflare-deploy");
+  }
+
+  if (plan.testflight) {
+    const directory = plan.testflight.swiftDirectory;
+    const prefix = directory === "." ? "" : `${directory}/`;
+    disk.createDir(`${prefix}scripts`);
+    disk.writeFile(
+      `${prefix}scripts/archive`,
+      template("testflight/archive").replaceAll("__TEAM_ID__", appleTeamId),
+    );
+    fs.chmodSync(disk.getAbsolutePath(`${prefix}scripts/archive`), 0o755);
+    disk.copyDir({
+      from: assetFilePath("testflight/Assets.xcassets"),
+      to: `${prefix}Sources/App/Assets.xcassets`,
+    });
+    const paths = prefix
+      ? [`${prefix}**`, ".github/workflows/testflight.yml"]
+      : [
+          "Sources/**",
+          "App.xcodeproj/**",
+          "Package.swift",
+          "scripts/archive",
+          ".github/workflows/testflight.yml",
+        ];
+    const pattern = prefix
+      ? `^(${prefix.replaceAll("-", "\\-")}|\\.github/workflows/testflight\\.yml$)`
+      : "^(Sources/|App\\.xcodeproj/|Package\\.swift$|scripts/archive$|\\.github/workflows/testflight\\.yml$)";
+    disk.writeFile(
+      ".github/workflows/testflight.yml",
+      fill(template("testflight/testflight.yml"))
+        .replaceAll("      - __PATHS__", paths.map((p) => `      - ${p}`).join("\n"))
+        .replaceAll("__PATHS_PATTERN__", pattern)
+        .replaceAll("__SWIFT_DIRECTORY__", directory)
+        .replaceAll("__SWIFT_PREFIX__", prefix)
+        .replaceAll("# __ENV__\n", options.workflowEnv ? options.workflowEnv + "\n\n" : ""),
+    );
+    docs("testflight");
+  }
+}
+
+function waitFor(check: () => boolean, seconds: number) {
+  const deadline = Date.now() + seconds * 1000;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    Bun.sleepSync(5000);
+  }
+  return check();
+}
+
+/**
+ * Runs after the GitHub repository exists and before the first push, so the first CI run already has its secrets and
+ * npm already trusts the release workflow. Returns the steps left for a person.
+ */
+export function connectGithubActions(
+  plan: ActionPlan,
+  options: { interactive: boolean },
+): string[] {
+  const manual: string[] = [];
+
+  if (plan.secrets.length) {
+    cmd("env-manager init --yes");
+    cmd("env-manager up");
+    const info = JSON.parse(probe(["env-manager", "info"]).stdout || "{}") as {
+      environments?: string[];
+    };
+    if (!info.environments?.includes("prod")) {
+      const hasAppEnv = fs
+        .readFileSync(disk.getAbsolutePath(".env"), "utf8")
+        .includes("\nAPP_ENV=");
+      cmd(`env-manager env create prod${hasAppEnv ? " --set APP_ENV=production" : ""}`);
+    }
+    cmd("env-manager sync github prod");
+  }
+
+  if (plan.npm) {
+    const { name } = plan.npm;
+    if (!probe(["npm", "whoami"]).ok) cmd("npm login");
+    if (!plan.npm.exists) {
+      // Trusted publishing can only be configured for a package that exists, so a placeholder creates it.
+      cmd("npm publish --access public");
+      if (!waitFor(() => probe(["npm", "view", `${name}@0.0.0`, "version"]).ok, 300))
+        throw new Error(
+          `npm never listed ${name}@0.0.0. Check https://www.npmjs.com/package/${name}, then rerun the npm steps by hand.`,
+        );
+      cmd(
+        `npm deprecate ${shellQuote(`${name}@0.0.0`)} ${shellQuote("Placeholder that created the package; install a later version.")}`,
+      );
+    }
+    if (!probe(["npm", "trust", "list", name]).stdout.includes(plan.repository))
+      cmd(
+        `npm trust github ${shellQuote(name)} --file release.yml --repo ${shellQuote(plan.repository)} --allow-publish --yes`,
+      );
+    cmd(`npm access set mfa=publish ${shellQuote(name)}`);
+  }
+
+  if (plan.testflight) {
+    const { bundleId } = plan.testflight;
+    const wait = options.interactive ? 20 : 0;
+    const ready = Bun.spawnSync(
+      [
+        "app-store-connect",
+        "testflight-setup",
+        bundleId,
+        "--name",
+        plan.name,
+        "--wait",
+        String(wait),
+      ],
+      { stdio: ["inherit", "inherit", "inherit"] },
+    );
+    if (ready.exitCode === 2)
+      manual.push(
+        `Create the App Store Connect app for ${bundleId} at https://appstoreconnect.apple.com/apps (+ > New App, iOS, Bundle ID ${bundleId}, SKU ${bundleId}), then run \`app-store-connect testflight-setup ${bundleId} --name ${shellQuote(plan.name)}\` and \`gh workflow run testflight.yml\`.`,
+      );
+    else if (ready.exitCode !== 0)
+      throw new Error("app-store-connect testflight-setup failed; see its output above.");
+  }
+  return manual;
+}
+
+export function describeAfterPush(plan: ActionPlan) {
+  const lines: string[] = [];
+  if (plan.npm)
+    lines.push(
+      `npm: CI publishes ${plan.npm.name}@0.1.0 once it passes; watch with \`gh run watch\`.`,
+    );
+  if (plan.cloudflare)
+    lines.push(`Cloudflare: CI deploys to https://${plan.cloudflare.domain} once it passes.`);
+  if (plan.testflight)
+    lines.push(
+      `TestFlight: the push uploads a build after a ten-minute debounce; \`app-store-connect builds ${plan.testflight.bundleId}\` shows it.`,
+    );
+  return lines;
+}

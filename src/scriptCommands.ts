@@ -140,6 +140,12 @@ export const SCRIPT_COMMANDS = [
     description: "List and read saved SMS messages from the sms-inbox API.",
   },
   {
+    name: "app-store-connect",
+    source: "src/app-store-connect.ts",
+    description:
+      "List App Store Connect apps and builds, and prepare an app's bundle id and internal TestFlight group.",
+  },
+  {
     name: "iphone-deploy",
     source: "src/iphone-deploy.ts",
     description: "Build Release iOS apps to install on a paired iPhone or upload an install link.",

@@ -1,4 +1,4 @@
-import type { StatusResponse } from "@repo/shared";
+import { handleApi } from "./api";
 import { config } from "./config";
 
 const uiBuildPath = new URL("../../ui/build/", import.meta.url);
@@ -7,16 +7,10 @@ const server = Bun.serve({
   development: config.environment === "development",
   idleTimeout: 120,
   port: config.port,
-  routes: {
-    "/api/status": () =>
-      Response.json({ ok: true, now: new Date().toISOString() } satisfies StatusResponse),
-  },
   async fetch(request) {
     const url = new URL(request.url);
 
-    if (url.pathname.startsWith("/api/")) {
-      return Response.json({ ok: false, error: "Not found" }, { status: 404 });
-    }
+    if (url.pathname.startsWith("/api/")) return handleApi(request);
 
     return staticFile(url.pathname);
   },

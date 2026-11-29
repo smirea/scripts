@@ -1,0 +1,5 @@
+## Releases
+
+`workflows/release.yml` runs after CI passes on a push to the default branch. Its `scripts/release.ts` stops when the branch moved past the commit CI tested, turns pending changesets into a version and a `CHANGELOG.md` entry, publishes with `npm publish` unless npm already has that version, then commits the version as `github-actions[bot]`. Publishing comes before the push so a rerun converges. A push made with the workflow's token starts no CI run, so a release never triggers another. npm trusts this workflow by its file name through [trusted publishing](https://docs.npmjs.com/trusted-publishers), so no token is stored anywhere and every version carries provenance. Renaming `release.yml` breaks publishing until the trusted publisher on npmjs.com names the new file. The package's npm settings disallow publishing with tokens.
+
+On pull requests, the `changeset` job fails when `src` (tests aside) or `package.json` changed without a changeset. The `package` task packs the package and fails when the tarball holds anything but the source, the manifest, the docs and the license.

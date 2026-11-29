@@ -8,6 +8,19 @@ import { env } from "node:process";
 import { hideBin } from "yargs/helpers";
 
 import { textBlock } from "../utils/textBlock";
+import {
+  type ActionPlan,
+  bundleIdFor,
+  connectGithubActions,
+  describeAfterPush,
+  describePlan,
+  envAdditions,
+  type GithubAction,
+  githubActions,
+  planGithubActions,
+  scaffoldGithubActions,
+  testflightBuildSettings,
+} from "./github-actions";
 
 if (!env.HOME) throw new Error("HOME is not set");
 
@@ -35,6 +48,9 @@ interface ScaffoldArgs {
   overwriteExistingRepo: boolean;
   localhost?: string;
   port?: string;
+  githubActions: GithubAction[];
+  npmName?: string;
+  domain?: string;
   dryRun: boolean;
 }
 
@@ -77,13 +93,13 @@ function ignoreEnvReaders(readers: string[]) {
 
 // CI never runs env-manager, so no per-target values file exists there. A script that runs from a subdirectory, and
 // xcodebuild, read the required schema defaults from the workflow's environment instead.
-function workflowEnv(network: { apiPort: number; clientPort: number }) {
+function workflowEnv(network: { apiPort: number; clientPort: number; apiUrl?: string }) {
   return textBlock`
 		# The schema defaults that the committed readers and check scripts require. CI never runs env-manager, so no
 		# per-target values file exists: scripts that run from a subdirectory and xcodebuild read these instead. Nothing
 		# here is secret. A job that needs a credential takes it from a repository secret.
 		env:
-		  API_URL: http://127.0.0.1:${network.apiPort}
+		  API_URL: ${network.apiUrl ?? `http://127.0.0.1:${network.apiPort}`}
 		  API_PORT: ${network.apiPort}
 		  UI_PORT: ${network.clientPort}
 		  APP_ENV: development
@@ -253,7 +269,7 @@ function getClientServerNetworkConfig(args: ScaffoldArgs) {
   };
 }
 
-function scaffoldSwift(args: ScaffoldArgs, directory = ".") {
+function scaffoldSwift(args: ScaffoldArgs, plan: ActionPlan | undefined, directory = ".") {
   const target = (file: string) => path.join(directory, file);
   const runner = "scripts/run";
   const hasConfig = directory !== ".";
@@ -282,12 +298,12 @@ function scaffoldSwift(args: ScaffoldArgs, directory = ".") {
   fs.chmodSync(disk.getAbsolutePath(target(runner)), 0o755);
   const projectFile = target("App.xcodeproj/project.pbxproj");
   const template = fs.readFileSync(disk.getAbsolutePath(projectFile), "utf8");
-  const bundleName = args.name.toLowerCase().replace(/[^a-z0-9-]/g, "-");
   disk.writeFile(
     projectFile,
     template
       .replaceAll("__APP_NAME__", () => JSON.stringify(args.name))
-      .replaceAll("__BUNDLE_ID__", `com.stefan.${bundleName}`)
+      .replaceAll("__BUNDLE_ID__", bundleIdFor(args.name))
+      .replaceAll("__TESTFLIGHT_BUILD_SETTINGS__", testflightBuildSettings(plan))
       .replaceAll("__CONFIG_GROUP_CHILD__", hasConfig ? "A00000000000000000000016, " : "")
       .replaceAll(
         "__CONFIG_FILE_REFERENCE__",
@@ -365,7 +381,6 @@ function scaffoldApp(args: ScaffoldArgs) {
   const root = path.resolve(args.path, args.name);
   const hasClientServer = args.type === "client-server" || args.type === "monorepo-swift";
   const hasBunScaffold = args.type !== "swift" && args.type !== "empty";
-  const hasEnv = hasClientServer;
   const hasCi = args.type !== "empty";
 
   const dependencies: string[] = ["es-toolkit"];
@@ -393,8 +408,20 @@ function scaffoldApp(args: ScaffoldArgs) {
           }).toString(),
         )
       : undefined;
-  const clientServerNetwork = hasEnv ? getClientServerNetworkConfig(args) : undefined;
+  const clientServerNetwork = hasClientServer ? getClientServerNetworkConfig(args) : undefined;
   const branch = existingRepo?.defaultBranchRef?.name ?? "master";
+  const plan = planGithubActions({
+    actions: args.githubActions,
+    name: args.name,
+    type: args.type,
+    repo: args.repo,
+    branch,
+    owner: existingRepo?.sshUrl.match(/github\.com[:/]([^/]+)\//)?.[1],
+    overwrite: overwriteExistingRepo,
+    npmName: args.npmName,
+    domain: args.domain,
+  });
+  const hasEnv = hasClientServer || !!plan?.secrets.length;
 
   if (args.dryRun) {
     console.log(
@@ -416,6 +443,7 @@ function scaffoldApp(args: ScaffoldArgs) {
         `[dry-run] GitHub: create ${args.repo} repo ${args.name} and invite AI collaborator`,
       );
     }
+    for (const line of plan ? describePlan(plan) : []) console.log(`[dry-run] ${line}`);
     return;
   }
 
@@ -490,7 +518,10 @@ function scaffoldApp(args: ScaffoldArgs) {
           build: "bun build src/index.ts --target bun --outdir dist",
         },
       }));
-      dependencies.push("lodash", "kill-port-process");
+      // A published library carries no runtime dependencies it never imports.
+      if (plan?.npm) dependencies.length = 0;
+      else dependencies.push("lodash", "kill-port-process");
+      if (plan?.npm) devDependencies.push("@changesets/cli");
       break;
     }
     case "client-server":
@@ -504,11 +535,12 @@ function scaffoldApp(args: ScaffoldArgs) {
       disk.copyDir({ from: assetFilePath("client-server/apps/ui"), to: "apps/ui" });
       console.log(style.header("create shared"));
       disk.copyDir({ from: assetFilePath("client-server/packages/shared"), to: "packages/shared" });
+      const additions = envAdditions(plan, true);
       disk.writeFile(
         ".env",
         textBlock`
 					# env-manager: ${args.name}
-					# env-manager local:true
+					${plan?.secrets.length ? additions.header : "# env-manager local:true"}
 					# env-manager target: apps/ui format=ts path=.env.local generate=env.ts
 					# env-manager target: apps/server format=ts path=.env.local generate=src/env.ts
 					${hasIos ? "# env-manager target: app-ios format=swift path=Config/LocalSecrets.xcconfig generate=Config/check-env.sh" : ""}
@@ -521,6 +553,7 @@ function scaffoldApp(args: ScaffoldArgs) {
 					API_PORT=${network.apiPort} # {int:min(1),max(65535)}
 					# \`production\` in env-manager prod. apps/server/src/config.ts requires production-only secrets.
 					APP_ENV=development # {string:format(/^(development|production)$/)}
+					${additions.body ? "\n" + additions.body : ""}
 				`,
       );
       disk.updateJsonFile("package.json", (data) => ({
@@ -558,7 +591,7 @@ function scaffoldApp(args: ScaffoldArgs) {
         },
       }));
       if (hasIos) {
-        scaffoldSwift(args, "app-ios");
+        scaffoldSwift(args, plan, "app-ios");
         const content = fs.readFileSync(disk.getAbsolutePath("AGENTS.md"), "utf8");
         disk.writeFile(
           "AGENTS.md",
@@ -569,7 +602,18 @@ function scaffoldApp(args: ScaffoldArgs) {
       break;
     }
     case "swift":
-      scaffoldSwift(args);
+      scaffoldSwift(args, plan);
+      if (plan?.secrets.length) {
+        const additions = envAdditions(plan, false);
+        disk.writeFile(
+          ".env",
+          `# env-manager: ${args.name}\n${additions.header}\n\n${additions.body}\n`,
+        );
+        disk.writeFile(
+          ".gitignore",
+          fs.readFileSync(disk.getAbsolutePath(".gitignore"), "utf8") + ".env.local\n",
+        );
+      }
       break;
     case "chrome-extension": {
       for (const file of ["AGENTS.md", "tsconfig.json", "wxt.config.ts"]) {
@@ -646,12 +690,22 @@ function scaffoldApp(args: ScaffoldArgs) {
     cmd("env-manager gen --local");
   }
   if (hasCi) scaffoldGithub(args, branch, hasBunScaffold, hasClientServer, clientServerNetwork);
+  if (plan) {
+    const productionNetwork = clientServerNetwork && {
+      ...clientServerNetwork,
+      apiUrl: plan.cloudflare ? `https://${plan.cloudflare.domain}` : undefined,
+    };
+    scaffoldGithubActions(plan, {
+      workflowEnv: args.type === "monorepo-swift" ? workflowEnv(productionNetwork!) : undefined,
+    });
+  }
   assertNoUnreplacedTokens(root);
 
   // Before installing: the postinstall's `lefthook install` needs the repository.
   cmd(`git init -b ${shellQuote(branch)}`);
   if (hasClientServer) {
     cmd("bun install");
+    if (plan?.cloudflare) cmd("bun add -D wrangler");
   } else if (hasBunScaffold) {
     if (dependencies.length)
       cmd("bun add --ignore-scripts " + Array.from(new Set(dependencies)).sort().join(" "));
@@ -671,10 +725,19 @@ function scaffoldApp(args: ScaffoldArgs) {
     } else {
       cmd(`gh repo create ${shellQuote(args.name)} --${args.repo} --source=. --remote=origin`);
     }
+    const manual = plan ? connectGithubActions(plan, { interactive: !!process.stdin.isTTY }) : [];
     cmd(`git push ${overwriteExistingRepo ? "--force " : ""}-u origin ${shellQuote(branch)}`);
     if (!overwriteExistingRepo) {
       const inviteAiCommand = getInviteAiCommand(args.name);
       if (inviteAiCommand) cmd(inviteAiCommand);
+    }
+    if (plan) {
+      console.log(style.header("github actions"));
+      for (const line of describeAfterPush(plan)) console.log(line);
+      if (manual.length) {
+        console.log(style.header("left for you"));
+        for (const step of manual) console.log(`- ${step}`);
+      }
     }
   }
 }
@@ -727,11 +790,27 @@ if (import.meta.main) {
             type: "string",
             describe: "client port for client-server apps, API uses the next port",
           })
+          .option("github-actions", {
+            type: "string",
+            array: true,
+            choices: githubActions,
+            default: [] as GithubAction[],
+            describe:
+              "release workflows to set up, with their credentials and accounts: npm-publish (type node), testflight (swift, monorepo-swift), cloudflare-deploy (client-server, monorepo-swift)",
+          })
+          .option("npm-name", {
+            type: "string",
+            describe: "npm package name for npm-publish (default: @stefan.inc/<name>)",
+          })
+          .option("domain", {
+            type: "string",
+            describe: "custom domain for cloudflare-deploy (default: <name>.stf.lol)",
+          })
           .option("dry-run", {
             type: "boolean",
             default: false,
             describe:
-              "validate inputs and print planned writes without changing disk, localias, or GitHub",
+              "validate inputs and print planned writes without changing disk, localias, npm, App Store Connect, or GitHub",
           }),
       (argv) => {
         scaffoldApp({
@@ -742,6 +821,9 @@ if (import.meta.main) {
           overwriteExistingRepo: argv.overwriteExistingRepo,
           localhost: argv.localhost,
           port: argv.port,
+          githubActions: argv.githubActions as GithubAction[],
+          npmName: argv.npmName,
+          domain: argv.domain,
           dryRun: argv.dryRun,
         });
       },
