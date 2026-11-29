@@ -2,11 +2,11 @@ name: Sync GLOBAL_AGENTS.md
 
 on:
   push:
-    branches: ['master']
+    branches: ["master"]
     paths:
-      - 'src/scriptCommands.ts'
-      - 'src/sync-global-agents.ts'
-      - '.github/workflows/sync-global-agents.yml'
+      - "src/scriptCommands.ts"
+      - "src/sync-global-agents.ts"
+      - ".github/workflows/sync-global-agents.yml"
   workflow_dispatch:
 
 permissions:
@@ -25,8 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      CI: 'true'
-      LEFTHOOK: '0'
+      CI: "true"
+      LEFTHOOK: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
