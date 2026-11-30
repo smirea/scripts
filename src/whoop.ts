@@ -238,6 +238,11 @@ async function runCli(): Promise<void> {
       .parseAsync();
 
     const appToken = normalizeOptionalString(args["app-token"]);
+    if (args["app-token"] !== undefined && !appToken) {
+      throw new Error(
+        "--app-token is empty. Get the token with `~/code/chrome-browsergate/scripts/invoke get-session https://app.whoop.com/` (sign in to WHOOP in Chrome first) and pass it.",
+      );
+    }
     if (appToken) {
       const { userId, expiresAt } = await saveWhoopAppToken(appToken);
       console.log(
