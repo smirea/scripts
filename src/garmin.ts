@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { createScript } from "./utils/createScript";
 
-import { addDays, format, isValid, parseISO } from "date-fns";
+import { addDays, format, isValid, parseISO, startOfDay } from "date-fns";
 
 import env from "./env";
 import {
@@ -1015,7 +1015,7 @@ async function fetchStrainComparison(personal: PersonalApi, whoop: WhoopAppApi, 
       `WHOOP has no cycles starting ${day(range.start)}..${day(range.end)}; widen --days or check --start/--end.`,
     );
   }
-  const dates = eachDay({ start: new Date(cycles[0]!.start), end: new Date(cycles.at(-1)!.end) });
+  const dates = eachDay({ start: startOfDay(cycles[0]!.start), end: new Date(cycles.at(-1)!.end) });
   const [allDay, garminActivities, whoopHeartRate] = await Promise.all([
     fetchAllDayHeartRate(personal, dates),
     fetchActivities(personal, dates[0]!, dates.at(-1)!).then((activities) =>
