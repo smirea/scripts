@@ -20,7 +20,8 @@ type Task = {
   completedAt: number | null;
   reactions: { emoji: string; authorIds: string[] }[];
 };
-type View = { projects: Named[]; labels: Named[]; sections: Named[]; tasks: Task[] };
+type Section = Named & { projectId: string };
+type View = { projects: Named[]; labels: Named[]; sections: Section[]; tasks: Task[] };
 type Comment = { body: string; createdAt: number; author: { name: string; kind: string } };
 
 const repoRoot = path.resolve(import.meta.dir, "..");
@@ -144,9 +145,42 @@ function projectId(view: View, nameOrId: string): string {
   return matches[0]!.id;
 }
 
-function openTasks(view: View, project: string): Task[] {
+/** A section of the project by name, ignoring case like the API, or by id. */
+function sectionId(view: View, pid: string, nameOrId: string): string {
+  const inProject = view.sections.filter((s) => s.projectId === pid);
+  const match = inProject.find(
+    (s) => s.id === nameOrId || s.name.toLowerCase() === nameOrId.toLowerCase(),
+  );
+  if (!match)
+    throw new Error(
+      `no section ${nameOrId} in that project; sections: ${inProject.map((s) => s.name).join(", ") || "none"}. \`procrastimate sections <project> ${nameOrId}\` creates it`,
+    );
+  return match.id;
+}
+
+/** Subtasks hold no section; they sit in their root's. */
+function rootSection(view: View, task: Task): string | null {
+  const byId = new Map(view.tasks.map((t) => [t.id, t]));
+  const seen = new Set<string>();
+  let current = task;
+  while (current.parentId && !seen.has(current.id)) {
+    seen.add(current.id);
+    const parent = byId.get(current.parentId);
+    if (!parent) break;
+    current = parent;
+  }
+  return current.sectionId;
+}
+
+function openTasks(view: View, project: string, section?: string): Task[] {
   const pid = projectId(view, project);
-  return view.tasks.filter((t) => t.projectId === pid && t.completedAt === null);
+  const sid = section === undefined ? undefined : sectionId(view, pid, section);
+  return view.tasks.filter(
+    (t) =>
+      t.projectId === pid &&
+      t.completedAt === null &&
+      (sid === undefined || rootSection(view, t) === sid),
+  );
 }
 
 function findTask(view: View, id: string): Task {
@@ -212,6 +246,10 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
           type: "string",
           describe:
             "Only tasks with this reaction from anyone: an emoji or its name (eyes, question, stop, up, down).",
+        })
+        .option("section", {
+          type: "string",
+          describe: "Only tasks in this section (name or id), judged by a subtask's root.",
         }),
     async (argv) => {
       const view = await new Api().view();
@@ -219,7 +257,7 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
       const labels = names(view.labels);
       const sections = names(view.sections);
       const only = argv.reaction === undefined ? null : reactionArg(argv.reaction);
-      for (const t of openTasks(view, argv.project)) {
+      for (const t of openTasks(view, argv.project, argv.section)) {
         if (only && !t.reactions.some((r) => r.emoji === only)) continue;
         const reactions = t.reactions
           .map((r) => r.emoji + (r.authorIds.length > 1 ? r.authorIds.length : ""))
@@ -248,10 +286,14 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
           type: "string",
           demandOption: true,
           describe: "File to search for known task ids.",
+        })
+        .option("section", {
+          type: "string",
+          describe: "Only tasks in this section (name or id), judged by a subtask's root.",
         }),
     async (argv) => {
       const known = readFileSync(argv.file, "utf8");
-      for (const t of openTasks(await new Api().view(), argv.project))
+      for (const t of openTasks(await new Api().view(), argv.project, argv.section))
         if (!known.includes(t.id.slice(0, 8))) console.log(t.id);
     },
   )
@@ -441,12 +483,14 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
         })
         .positional("title", { type: "string", demandOption: true })
         .positional("notes", { type: "string" })
-        .option("section", { type: "string", describe: "Section id." })
+        .option("section", { type: "string", describe: "Section name or id." })
         .option("parent", { type: "string", describe: "Parent task id." })
         .option("dry-run", dryRun),
     async (argv) => {
       const api = new Api(argv.dryRun);
-      const pid = projectId(await api.view(), argv.project);
+      const view = await api.view();
+      const pid = projectId(view, argv.project);
+      const sid = argv.section === undefined ? undefined : sectionId(view, pid, argv.section);
       const find = async () =>
         (await api.view()).tasks.find(
           (t) => t.projectId === pid && t.title === argv.title && t.completedAt === null,
@@ -455,7 +499,7 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
         projectId: pid,
         title: argv.title,
         ...(argv.notes && { notes: argv.notes }),
-        ...(argv.section && { sectionId: argv.section }),
+        ...(sid && { sectionId: sid }),
         ...(argv.parent && { parentId: argv.parent }),
       };
       const existing = await find();
@@ -465,6 +509,41 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
         const id = existing ?? (await post().catch(find)) ?? (await post());
         console.log(`${id} ${taskRef({ id, title: argv.title })}`);
       }
+      api.report();
+    },
+  )
+  .command(
+    "sections <project> [names..]",
+    'Print each of the project\'s sections as "<id> <name>", after adding any of `names` it lacks (names match ignoring case); safe to rerun.',
+    (command) =>
+      command
+        .positional("project", {
+          type: "string",
+          demandOption: true,
+          describe: "Project name or id.",
+        })
+        .positional("names", {
+          type: "string",
+          array: true,
+          default: [] as string[],
+          describe: "Sections the project must have.",
+        })
+        .option("dry-run", dryRun),
+    async (argv) => {
+      const api = new Api(argv.dryRun);
+      const view = await api.view();
+      const pid = projectId(view, argv.project);
+      const has = (name: string) =>
+        view.sections.some(
+          (s) => s.projectId === pid && s.name.toLowerCase() === name.toLowerCase(),
+        );
+      for (const name of new Set(argv.names)) {
+        const body = { projectId: pid, name };
+        if (has(name) || api.skip(describeRequest("POST", "/sections", body))) continue;
+        view.sections.push(await api.json<Section>("POST", "/sections", body));
+      }
+      for (const s of view.sections.filter((s) => s.projectId === pid))
+        console.log(`${s.id} ${s.name}`);
       api.report();
     },
   )
@@ -510,13 +589,24 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
                 default: [] as string[],
                 describe: "Project names or ids to watch; none watches the whole space.",
               })
+              .option("section", {
+                type: "string",
+                array: true,
+                default: [] as string[],
+                describe:
+                  "Only these sections (names or ids) of the one project given, judged by a subtask's root.",
+              })
               .option("dry-run", dryRun),
           async (argv) => {
             const api = new Api(argv.dryRun);
             const view = await api.view();
+            const projectIds = argv.projects.map((p) => projectId(view, p));
+            if (argv.section.length && projectIds.length !== 1)
+              throw new Error("--section needs exactly one project, the one the sections are in");
             const body = {
               url: argv.url,
-              projectIds: argv.projects.map((p) => projectId(view, p)),
+              projectIds,
+              sectionIds: argv.section.map((s) => sectionId(view, projectIds[0]!, s)),
             };
             if (!api.skip(describeRequest("POST", "/webhooks", body)))
               console.log(JSON.stringify(await api.json("POST", "/webhooks", body), null, 2));
