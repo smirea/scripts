@@ -14,12 +14,20 @@
 - When the launcher targets a simulator it runs `agent-simulator claim`, and before a headless boot `agent-simulator wait`, which holds the boot while the Mac is busy. Exit code 3 means rerun the same command. Both are skipped where `~/bin/agent-simulator` is missing, as in CI.
 - Drive the simulator only with the command T3 Code's `device_open` returns, tapping by label (`press 'label="Save"' --settle`), and look at it with `device_screenshot`. Never write a wrapper around `simctl` or `idb` for taps or screenshots.
 - Settling the thread, or merging its PR, stops and deletes the worktree's simulators. `agent-simulator stop` shuts them down earlier.
-- `--pair-watch` pairs the simulator with a watch (the newest model on the newest watchOS, reusing an existing pair), boots both while the app builds, and installs and launches an embedded watch app. `./scripts/run -t <udid> --delete` (a udid only, never a name) shuts down and deletes the simulator and its paired watches; `simctl delete` of the phone alone leaves the watch behind.
+- The launcher builds the shared `App` scheme and installs everything the app embeds: app extensions such as widgets, and a watch app with its own extensions. It reads the project on every build, so a target added later is picked up without changing the launcher. When the project has a watch app, a simulator run pairs the simulator with a watch (the newest model on the newest watchOS, reusing an existing pair), boots both while the app builds, and installs and launches the watch app; `--phone-only` skips the watch. An app or extension target that `App` doesn't embed gets a warning, because nothing builds it. `./scripts/run -t <udid> --delete` (a udid only, never a name) shuts down and deletes the simulator and its paired watches; `simctl delete` of the phone alone leaves the watch behind.
 - `./scripts/run` grants every `simctl privacy` service on a first install, so simulators start on the default, granted path. It skips later installs because the grant also resets HealthKit access. To test a denied state, run `xcrun simctl privacy <udid> revoke <service> <bundle id>` first. HealthKit has no `simctl` service.
 - Physical devices need Xcode pairing, Developer Mode, and an unlocked screen. Configure automatic signing in Xcode, pass `--team`, or set `SWIFT_RUN_DEVELOPMENT_TEAM`.
 - Edit SwiftUI code and resources in `Sources/App`; Xcode picks up new files automatically. Open `App.xcodeproj` and use the shared `App` scheme for debugging.
 - Build errors leave the watcher running; fix the error and save again. Build output is in `DerivedData/device/build.log`, `DerivedData/simulator/build.log`, or `DerivedData/mac/build.log`.
 - Use the Xcode project for simulator builds and bundled resources; `swift run` launches the macOS executable.
+
+# Targets
+
+- `App` (`Sources/App`) is the iOS and macOS app. `setup-new-app --swift-targets` can add `Watch` (`Sources/Watch`, the watchOS app), `Widgets` (`Sources/Widgets`, the iOS WidgetKit extension), and `WatchWidgets` (`Sources/WatchWidgets`, the watch's complications). Each target has one synchronized source folder; an extension's Info.plist lives at `Config/<Target>-Info.plist`, outside it.
+- Every target links `Core`, which builds for iOS, macOS, and watchOS, so logic the watch or a widget shares with the app goes there.
+- `App` embeds the watch app and iOS extensions only in its iOS builds (`platformFilter = ios`), because it is also a macOS app. `Watch` embeds the watch's extensions.
+- To add a target later, use Xcode's File > New > Target and embed it in `App` (or in `Watch` for a watch extension), which Xcode's templates do. Point its synchronized folder at `Sources/<Target>`, and link `Core` if it needs it. Bundle ids extend the app's: `<app>.widgets`, `<app>.watchkitapp`, `<app>.watchkitapp.widgets`.
+- Sharing data between the app and an extension needs an App Group in each target's entitlements (`Config/<Target>.entitlements`). The launcher's simulator builds are unsigned, so entitlements, App Groups included, apply only to device builds and TestFlight.
 
 # Logic and tests
 

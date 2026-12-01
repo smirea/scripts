@@ -66,18 +66,24 @@ xcodebuild archive -project App.xcodeproj -scheme App -configuration Release \
 
 # Export keeps only the entitlements a bundle is already signed with, so an unsigned archive would ship without them.
 # Ad-hoc signing with the expanded entitlements carries them through; Xcode expands $(AppIdentifierPrefix) only when it
-# signs, so this does.
+# signs, so this does. Every embedded app and extension (a watch app, widgets) is signed too, innermost first so each
+# outer signature seals the inner ones, with Config/<bundle name>.entitlements when that file exists.
 app=$archive/Products/Applications/App.app
 codesign --force --deep --sign - "$app"
-if [ -f Config/App.entitlements ]; then
-    entitlements=$out/App.entitlements
-    sed "s/\$(AppIdentifierPrefix)/$team./g" Config/App.entitlements > "$entitlements"
-    if grep -q '\$(' "$entitlements"; then
-        echo "Unexpanded build setting in Config/App.entitlements" >&2
-        exit 1
+while IFS= read -r bundle; do
+    name=$(basename "${bundle%.*}")
+    if [ -f "Config/$name.entitlements" ]; then
+        entitlements=$out/$name.entitlements
+        sed "s/\$(AppIdentifierPrefix)/$team./g" "Config/$name.entitlements" > "$entitlements"
+        if grep -q '\$(' "$entitlements"; then
+            echo "Unexpanded build setting in Config/$name.entitlements" >&2
+            exit 1
+        fi
+        codesign --force --sign - --entitlements "$entitlements" "$bundle"
+    else
+        codesign --force --sign - "$bundle"
     fi
-    codesign --force --sign - --entitlements "$entitlements" "$app"
-fi
+done < <(find "$app" \( -name '*.app' -o -name '*.appex' \) -print | awk '{ print length, $0 }' | sort -rn | cut -d' ' -f2-)
 
 xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$options" -exportPath "$out/export" \
     -allowProvisioningUpdates \

@@ -37,9 +37,11 @@ const appTypes = [
   "chrome-extension",
 ] as const;
 const repoTypes = ["public", "private", "internal", "none"] as const;
+const swiftTargets = ["watch", "widgets", "watch-widgets"] as const;
 
 type AppType = (typeof appTypes)[number];
 type RepoType = (typeof repoTypes)[number];
+type SwiftTarget = (typeof swiftTargets)[number];
 
 interface ScaffoldArgs {
   name: string;
@@ -50,6 +52,7 @@ interface ScaffoldArgs {
   localhost?: string;
   port?: string;
   githubActions: GithubAction[];
+  swiftTargets: SwiftTarget[];
   npmName?: string;
   domain?: string;
   dryRun: boolean;
@@ -270,6 +273,49 @@ function getClientServerNetworkConfig(args: ScaffoldArgs) {
   };
 }
 
+// Each optional target's objects live in files/swift/targets/<target>/objects.pbxproj under ids that start with its
+// letter; the suffixes below are the ones the base project's lists reference.
+const swiftTargetParts: Record<SwiftTarget, { letter: string; embeddedIn: "App" | "Watch" }> = {
+  watch: { letter: "B", embeddedIn: "App" },
+  widgets: { letter: "C", embeddedIn: "App" },
+  "watch-widgets": { letter: "D", embeddedIn: "Watch" },
+};
+
+/** The targets to scaffold, in project order. A watch's widgets need the watch app that embeds them. */
+function resolveSwiftTargets(args: Pick<ScaffoldArgs, "type" | "swiftTargets">): SwiftTarget[] {
+  const requested = new Set(args.swiftTargets);
+  if (!requested.size) return [];
+  if (args.type !== "swift" && args.type !== "monorepo-swift")
+    throw new Error(`--swift-targets needs --type swift or monorepo-swift, not ${args.type}`);
+  if (requested.has("watch-widgets")) requested.add("watch");
+  return swiftTargets.filter((target) => requested.has(target));
+}
+
+function swiftTargetProject(targets: SwiftTarget[], plan: ActionPlan | undefined) {
+  const id = (target: SwiftTarget, suffix: string) =>
+    swiftTargetParts[target].letter.padEnd(24 - suffix.length, "0") + suffix;
+  const list = (ids: string[]) => ids.map((entry) => ", " + entry).join("");
+  const embeddedIn = (parent: "App" | "Watch") =>
+    targets.filter((target) => swiftTargetParts[target].embeddedIn === parent);
+  // The objects go in first: they hold the watch's tokens.
+  return {
+    __EXTRA_OBJECTS__: targets
+      .map((target) =>
+        fs.readFileSync(assetFilePath(`swift/targets/${target}/objects.pbxproj`), "utf8"),
+      )
+      .join("")
+      .trim(),
+    __EXTRA_TARGETS__: list(targets.map((target) => id(target, "01"))),
+    __EXTRA_GROUPS__: list(targets.map((target) => id(target, "06"))),
+    __EXTRA_PRODUCTS__: list(targets.map((target) => id(target, "02"))),
+    __APP_EMBED_PHASES__: list(embeddedIn("App").map((target) => id(target, "0B"))),
+    __APP_DEPENDENCIES__: list(embeddedIn("App").map((target) => id(target, "0E"))),
+    __WATCH_EMBED_PHASES__: list(embeddedIn("Watch").map((target) => id(target, "0B"))),
+    __WATCH_DEPENDENCIES__: list(embeddedIn("Watch").map((target) => id(target, "0E"))),
+    __WATCH_APP_ICON__: plan?.testflight ? "ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;" : "",
+  };
+}
+
 function scaffoldSwift(args: ScaffoldArgs, plan: ActionPlan | undefined, directory = ".") {
   const target = (file: string) => path.join(directory, file);
   const runner = "scripts/run";
@@ -297,8 +343,29 @@ function scaffoldSwift(args: ScaffoldArgs, plan: ActionPlan | undefined, directo
   disk.createDir(target(path.dirname(runner)));
   disk.copyFile({ from: assetFilePath("swift/scripts/run"), to: target(runner) });
   fs.chmodSync(disk.getAbsolutePath(target(runner)), 0o755);
+  const targets = resolveSwiftTargets(args);
+  for (const extra of targets) {
+    const folder = `swift/targets/${extra}`;
+    for (const sub of ["Sources", "Config"]) {
+      if (fs.existsSync(assetFilePath(`${folder}/${sub}`)))
+        disk.copyDir({ from: assetFilePath(`${folder}/${sub}`), to: target(sub) });
+    }
+  }
+  if (plan?.testflight && targets.includes("watch")) {
+    const icons = target("Sources/Watch/Assets.xcassets");
+    disk.copyDir({ from: assetFilePath("github-actions/testflight/Assets.xcassets"), to: icons });
+    const contents = `${icons}/AppIcon.appiconset/Contents.json`;
+    disk.writeFile(
+      contents,
+      fs
+        .readFileSync(disk.getAbsolutePath(contents), "utf8")
+        .replace('"platform": "ios"', '"platform": "watchos"'),
+    );
+  }
   const projectFile = target("App.xcodeproj/project.pbxproj");
-  const template = fs.readFileSync(disk.getAbsolutePath(projectFile), "utf8");
+  let template = fs.readFileSync(disk.getAbsolutePath(projectFile), "utf8");
+  for (const [token, value] of Object.entries(swiftTargetProject(targets, plan)))
+    template = template.replaceAll(token, () => value);
   disk.writeFile(
     projectFile,
     template
@@ -383,6 +450,7 @@ function scaffoldApp(args: ScaffoldArgs) {
   const hasClientServer = args.type === "client-server" || args.type === "monorepo-swift";
   const hasBunScaffold = args.type !== "swift" && args.type !== "empty";
   const hasCi = args.type !== "empty";
+  resolveSwiftTargets(args);
 
   const dependencies: string[] = ["es-toolkit"];
   const devDependencies: string[] = ["@types/bun", "lefthook", "oxlint", "typescript"];
@@ -444,6 +512,9 @@ function scaffoldApp(args: ScaffoldArgs) {
         `[dry-run] GitHub: create ${args.repo} repo ${args.name} and invite AI collaborator`,
       );
     }
+    const extraTargets = resolveSwiftTargets(args);
+    if (extraTargets.length)
+      console.log(`[dry-run] Swift targets: App, ${extraTargets.join(", ")}`);
     for (const line of plan ? describePlan(plan) : []) console.log(`[dry-run] ${line}`);
     return;
   }
@@ -802,6 +873,14 @@ if (import.meta.main) {
             describe:
               "release workflows to set up, with their credentials and accounts: npm-publish (type node), testflight (swift, monorepo-swift), cloudflare-deploy (client-server, monorepo-swift)",
           })
+          .option("swift-targets", {
+            type: "string",
+            array: true,
+            choices: swiftTargets,
+            default: [] as SwiftTarget[],
+            describe:
+              "extra Xcode targets the app embeds (type swift, monorepo-swift): watch (watchOS app), widgets (iOS WidgetKit extension), watch-widgets (watch complications; adds watch)",
+          })
           .option("npm-name", {
             type: "string",
             describe: "npm package name for npm-publish (default: @stefan.inc/<name>)",
@@ -826,6 +905,7 @@ if (import.meta.main) {
           localhost: argv.localhost,
           port: argv.port,
           githubActions: argv.githubActions as GithubAction[],
+          swiftTargets: argv.swiftTargets as SwiftTarget[],
           npmName: argv.npmName,
           domain: argv.domain,
           dryRun: argv.dryRun,

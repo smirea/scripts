@@ -1,0 +1,79 @@
+        /* WatchWidgets: the watchOS WidgetKit extension (complications and Smart Stack widgets). Watch embeds it. */
+        D00000000000000000000001 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = D00000000000000000000008;
+            buildPhases = (D00000000000000000000003, D00000000000000000000004, D00000000000000000000005);
+            buildRules = ();
+            dependencies = (D00000000000000000000011);
+            fileSystemSynchronizedGroups = (D00000000000000000000006);
+            name = WatchWidgets;
+            productName = WatchWidgets;
+            productReference = D00000000000000000000002;
+            productType = "com.apple.product-type.app-extension";
+        };
+        D00000000000000000000002 = { isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = WatchWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+        D00000000000000000000003 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        D00000000000000000000004 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (D00000000000000000000012); runOnlyForDeploymentPostprocessing = 0; };
+        D00000000000000000000005 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        D00000000000000000000006 = { isa = PBXFileSystemSynchronizedRootGroup; path = Sources/WatchWidgets; sourceTree = "<group>"; };
+        D00000000000000000000008 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (D00000000000000000000009, D0000000000000000000000A);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        D00000000000000000000009 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 1;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = "Config/WatchWidgets-Info.plist";
+                INFOPLIST_KEY_CFBundleDisplayName = __APP_NAME__;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks");
+                MARKETING_VERSION = 1.0;
+                PRODUCT_BUNDLE_IDENTIFIER = __BUNDLE_ID__.watchkitapp.widgets;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SDKROOT = watchos;
+                SKIP_INSTALL = YES;
+                SUPPORTED_PLATFORMS = "watchos watchsimulator";
+                TARGETED_DEVICE_FAMILY = 4;
+                WATCHOS_DEPLOYMENT_TARGET = 27.0;
+            };
+            name = Debug;
+        };
+        D0000000000000000000000A = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 1;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_FILE = "Config/WatchWidgets-Info.plist";
+                INFOPLIST_KEY_CFBundleDisplayName = __APP_NAME__;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks");
+                MARKETING_VERSION = 1.0;
+                PRODUCT_BUNDLE_IDENTIFIER = __BUNDLE_ID__.watchkitapp.widgets;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SDKROOT = watchos;
+                SKIP_INSTALL = YES;
+                SUPPORTED_PLATFORMS = "watchos watchsimulator";
+                TARGETED_DEVICE_FAMILY = 4;
+                WATCHOS_DEPLOYMENT_TARGET = 27.0;
+            };
+            name = Release;
+        };
+        D0000000000000000000000B = {
+            isa = PBXCopyFilesBuildPhase;
+            buildActionMask = 2147483647;
+            dstPath = "";
+            dstSubfolderSpec = 13;
+            files = (D0000000000000000000000C);
+            name = "Embed Foundation Extensions";
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        D0000000000000000000000C = { isa = PBXBuildFile; fileRef = D00000000000000000000002; settings = { ATTRIBUTES = (RemoveHeadersOnCopy); }; };
+        D0000000000000000000000D = { isa = PBXContainerItemProxy; containerPortal = A00000000000000000000001; proxyType = 1; remoteGlobalIDString = D00000000000000000000001; remoteInfo = WatchWidgets; };
+        D0000000000000000000000E = { isa = PBXTargetDependency; target = D00000000000000000000001; targetProxy = D0000000000000000000000D; };
+        D00000000000000000000010 = { isa = PBXContainerItemProxy; containerPortal = A00000000000000000000001; proxyType = 1; remoteGlobalIDString = A00000000000000000000021; remoteInfo = Core; };
+        D00000000000000000000011 = { isa = PBXTargetDependency; target = A00000000000000000000021; targetProxy = D00000000000000000000010; };
+        D00000000000000000000012 = { isa = PBXBuildFile; fileRef = A00000000000000000000022; };

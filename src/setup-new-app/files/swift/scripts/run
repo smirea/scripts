@@ -15,7 +15,7 @@ const { values } = parseArgs({
         watch: { type: "boolean", short: "w", default: true },
         "no-watch": { type: "boolean" },
         headless: { type: "boolean" },
-        "pair-watch": { type: "boolean" },
+        "phone-only": { type: "boolean" },
         delete: { type: "boolean" },
         team: { type: "string", default: process.env.SWIFT_RUN_DEVELOPMENT_TEAM },
         help: { type: "boolean", short: "h" },
@@ -56,6 +56,57 @@ function xcodeProject() {
     const projects = readdirSync(root).filter(file => file.endsWith(".xcodeproj"));
     if (projects.length !== 1) throw new Error("Expected one Xcode project in the repository root.");
     return projects[0];
+}
+
+type ProjectTarget = { name: string; productType: string; sdk?: string; dependencies: string[]; id: string };
+
+/** The project's targets, read through plutil, which parses the pbxproj's plist format. */
+function projectTargets(project: string): ProjectTarget[] {
+    const file = join(root, project, "project.pbxproj");
+    const result = Bun.spawnSync(["plutil", "-convert", "json", "-o", "-", file], { stdout: "pipe", stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(`plutil cannot read ${file}: ${result.stderr.toString().trim()}`);
+    const { objects, rootObject } = JSON.parse(result.stdout.toString());
+    const debugSettings = (id: string) => objects[objects[id].buildConfigurationList].buildConfigurations
+        .map((config: string) => objects[config]).find((config: any) => config.name === "Debug")?.buildSettings ?? {};
+    const projectSDK = debugSettings(rootObject).SDKROOT;
+    return (objects[rootObject].targets as string[]).map(id => ({
+        id,
+        name: objects[id].name,
+        productType: objects[id].productType ?? "",
+        sdk: debugSettings(id).SDKROOT ?? projectSDK,
+        dependencies: (objects[id].dependencies ?? []).map((dependency: string) =>
+            objects[dependency].target ?? objects[objects[dependency].targetProxy]?.remoteGlobalIDString).filter(Boolean),
+    }));
+}
+
+const installable = /^com\.apple\.product-type\.(application|app-extension|extensionkit-extension|watchkit2-extension)/;
+const warned = new Set<string>();
+
+/** Whether the project has a watchOS app, so a simulator run pairs a watch while the app builds. Also warns, once per
+ * target, about an app or extension the scheme never builds: the launcher installs only what the app embeds. */
+function inspectProject(project: string) {
+    const all = projectTargets(project);
+    const scheme = basename(project, ".xcodeproj");
+    const built = new Set<string>();
+    const visit = (id: string) => {
+        if (built.has(id)) return;
+        built.add(id);
+        all.find(target => target.id === id)?.dependencies.forEach(visit);
+    };
+    const main = all.find(target => target.name === scheme);
+    if (!main) throw new Error(`${project} has no target named ${scheme}, which the ${scheme} scheme builds.`);
+    visit(main.id);
+    for (const target of all) {
+        if (built.has(target.id) || !installable.test(target.productType) || warned.has(target.name)) continue;
+        warned.add(target.name);
+        console.warn(`Target ${target.name} is not embedded in ${scheme}, so ${runCommand} never builds or installs it. Embed it in the ${scheme} target (Xcode: ${scheme} target > General > Frameworks, Libraries, and Embedded Content).`);
+    }
+    return { hasWatchApp: all.some(target => built.has(target.id) && target.sdk === "watchos" && /application/.test(target.productType)) };
+}
+
+function embedded(app: string, mac: boolean): string[] {
+    const plugins = join(app, mac ? "Contents/PlugIns" : "PlugIns");
+    return existsSync(plugins) ? readdirSync(plugins).filter(file => file.endsWith(".appex")).sort() : [];
 }
 
 function minimumIOSMajor(project: string) {
@@ -184,8 +235,10 @@ async function deploy(target: Target, project: string) {
     ensureDiskRoom(build);
     const log = join(build, "build.log");
     const fd = openSync(log, "w");
+    const { hasWatchApp } = inspectProject(project);
+    const withWatch = hasWatchApp && !values["phone-only"];
     // A boot still running after a failed build is reused, so a quick save can't pair a second watch.
-    booting ??= target.kind === "simulator" ? boot(target).finally(() => { booting = undefined; }) : undefined;
+    booting ??= target.kind === "simulator" ? boot(target, withWatch).finally(() => { booting = undefined; }) : undefined;
     booting?.catch(() => {});
     const thisBoot = booting;
     try {
@@ -218,23 +271,26 @@ async function deploy(target: Target, project: string) {
         // Agents test the granted path by default and revoke what a test needs denied. Only on a first install: the
         // grant also resets the app's Health access, which would bring Health's sheet back on every run.
         if (fresh) await command(["xcrun", "simctl", "privacy", target.id, "grant", "all", bundle], true);
-        const watch = await installWatchApp(target, app);
+        const watch = values["phone-only"] ? undefined : await installWatchApp(target, app);
         await command(["xcrun", "simctl", "launch", "--terminate-running-process", target.id, bundle]);
         if (watch) await launchWatchApp(watch);
     } else if (target.kind === "device") {
         await command(["xcrun", "devicectl", "device", "install", "app", "--device", target.id, app]);
         await command(["xcrun", "devicectl", "device", "process", "launch", "--device", target.id, "--terminate-existing", bundle]);
+        if (watchAppIn(app)) console.log("The watch app installs on a paired Apple Watch from the iPhone's Watch app > Available Apps, or by itself with Automatic App Install on.");
     } else {
         await command(["osascript", "-e", `if application ${JSON.stringify(app)} is running then tell application ${JSON.stringify(app)} to quit`]);
         await command(["open", "-n", app]);
     }
+    const extensions = embedded(app, target.kind === "mac");
+    if (extensions.length) console.log(`Installed with ${extensions.join(", ")}.`);
     console.log(`App is running on ${target.name}.`);
 }
 
-/** Pairs a watch when asked, then boots the phone and its watch side by side while the app builds, so cold boots stay
- * off a fresh simulator's first launch. */
-async function boot(target: Target) {
-    if (values["pair-watch"]) await pairWatch(target);
+/** Pairs a watch when the project has a watch app, then boots the phone and its watch side by side while the app
+ * builds, so cold boots stay off a fresh simulator's first launch. */
+async function boot(target: Target, withWatch: boolean) {
+    if (withWatch) await pairWatch(target);
     const watch = (await pairs()).find(pair => pair.phone.udid === target.id && pair.active)?.watch;
     await Promise.all([target.id, ...(watch ? [watch.udid] : [])].map(udid => command(["xcrun", "simctl", "bootstatus", udid, "-b"], true)));
 }
@@ -279,14 +335,22 @@ async function deleteSimulator(target: Target) {
     console.log(`Deleted ${target.name}${watches.length ? ` and ${watches.length} paired watch${watches.length > 1 ? "es" : ""}` : ""}.`);
 }
 
-/** Installs the embedded watch app on the simulator's paired watch (`xcrun simctl pair`), booting it, so the phone
- * sees the watch app as installed. Simulators without a pair, and apps without an embedded watch app, skip this. */
-async function installWatchApp(target: Target, app: string): Promise<{ udid: string; name: string; bundle: string; app: string } | undefined> {
-    const watch = (await pairs()).find(pair => pair.phone.udid === target.id && pair.active)?.watch;
+function watchAppIn(app: string) {
     const watchApps = existsSync(join(app, "Watch")) ? readdirSync(join(app, "Watch")).filter(file => file.endsWith(".app")) : [];
-    if (!watch || watchApps.length !== 1) return;
-    const watchApp = join(app, "Watch", watchApps[0]);
-    console.log(`Installing the watch app on ${watch.name}…`);
+    if (watchApps.length > 1) throw new Error(`${app} embeds ${watchApps.length} watch apps; a phone app embeds at most one.`);
+    return watchApps[0] && join(app, "Watch", watchApps[0]);
+}
+
+/** Installs the embedded watch app, with its own extensions, on the simulator's paired watch (`xcrun simctl pair`),
+ * pairing one first if the project's watch app wasn't detected before the build, so the phone sees it as installed. */
+async function installWatchApp(target: Target, app: string): Promise<{ udid: string; name: string; bundle: string; app: string } | undefined> {
+    const watchApp = watchAppIn(app);
+    if (!watchApp) return;
+    await pairWatch(target);
+    const watch = (await pairs()).find(pair => pair.phone.udid === target.id && pair.active)?.watch;
+    if (!watch) throw new Error(`No active watch is paired with ${target.name}; run with --phone-only to skip the watch app.`);
+    const extensions = embedded(watchApp, false);
+    console.log(`Installing ${basename(watchApp)}${extensions.length ? ` with ${extensions.join(", ")}` : ""} on ${watch.name}…`);
     if (watch.state !== "Booted") await command(["xcrun", "simctl", "boot", watch.udid]);
     await command(["xcrun", "simctl", "bootstatus", watch.udid, "-b"], true);
     await command(["xcrun", "simctl", "install", watch.udid, watchApp]);
@@ -332,14 +396,16 @@ async function launchWatchApp(watch: { udid: string; name: string; bundle: strin
 
 async function main() {
     if (values.help) {
-        console.log(`Usage: ${runCommand} [-t simulator|mac|<target-index-name-or-id>] [--targets] [--watch|-w] [--no-watch] [--headless] [--pair-watch] [--delete] [--team TEAM_ID]
+        console.log(`Usage: ${runCommand} [-t simulator|mac|<target-index-name-or-id>] [--targets] [--watch|-w] [--no-watch] [--headless] [--phone-only] [--delete] [--team TEAM_ID]
 
 Defaults to a connected iOS device, then a booted simulator, then an available simulator, then My Mac.
 SWIFT_RUN_DEFAULT_TARGET overrides this choice when -t/--target is omitted. --targets marks the effective default with *.
 Watching is enabled by default. Saves rebuild and restart the app. Ctrl-C stops watching.
 --headless skips opening Simulator.app or Device Hub; the simulator still boots and runs the app. A headless boot
 first waits on agent-simulator wait for room on the Mac, exiting 3 (rerun) after 3 minutes.
---pair-watch pairs a watch with the simulator first, reusing its pair if it has one, and runs the watch app on it.
+The app installs with everything it embeds: app extensions such as widgets, and a watch app with its own extensions.
+When the project has a watch app, a simulator run pairs a watch with the simulator (reusing its pair), boots both, and
+runs the watch app on it. --phone-only skips the watch. An app or extension target the app doesn't embed gets a warning.
 --delete shuts down and deletes the simulator and its paired watches instead of running.`);
         return;
     }

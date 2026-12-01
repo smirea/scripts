@@ -27,6 +27,10 @@ Set `SWIFT_RUN_DEFAULT_TARGET` to choose a default; `-t` overrides it. For dupli
 
 In an agent worktree, `./scripts/run -t "$(agent-simulator udid)" --headless` runs on the worktree's own simulator. The launcher claims a simulator it targets and waits for room on the Mac before a headless boot (`agent-simulator wait`, exit code 3 means rerun); both steps are skipped without `~/bin/agent-simulator`.
 
+## Watch and widgets
+
+The launcher installs everything the app embeds: widgets and other extensions, and a watch app with its complications. When the project has a watch app, a simulator run pairs a watch with the simulator, boots both, and launches the watch app. `--phone-only` skips the watch. Targets added later in Xcode are picked up as long as the `App` target embeds them; the launcher warns about one it doesn't.
+
 ## Device signing
 
 Pair the device in Xcode, enable Developer Mode, and unlock it. Configure automatic signing in Xcode or pass your team:

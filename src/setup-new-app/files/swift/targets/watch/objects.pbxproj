@@ -1,0 +1,86 @@
+        /* Watch: the watchOS app. App embeds it, and it links Core for the logic it shares with the phone. */
+        B00000000000000000000001 = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = B00000000000000000000008;
+            buildPhases = (B00000000000000000000003, B00000000000000000000004, B00000000000000000000005__WATCH_EMBED_PHASES__);
+            buildRules = ();
+            dependencies = (B00000000000000000000011__WATCH_DEPENDENCIES__);
+            fileSystemSynchronizedGroups = (B00000000000000000000006);
+            name = Watch;
+            productName = Watch;
+            productReference = B00000000000000000000002;
+            productType = "com.apple.product-type.application";
+        };
+        B00000000000000000000002 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Watch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        B00000000000000000000003 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        B00000000000000000000004 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000012); runOnlyForDeploymentPostprocessing = 0; };
+        B00000000000000000000005 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        B00000000000000000000006 = { isa = PBXFileSystemSynchronizedRootGroup; path = Sources/Watch; sourceTree = "<group>"; };
+        B00000000000000000000008 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (B00000000000000000000009, B0000000000000000000000A);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        B00000000000000000000009 = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                __WATCH_APP_ICON__
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 1;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_KEY_CFBundleDisplayName = __APP_NAME__;
+                INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown";
+                INFOPLIST_KEY_WKCompanionAppBundleIdentifier = __BUNDLE_ID__;
+                INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp = NO;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+                MARKETING_VERSION = 1.0;
+                PRODUCT_BUNDLE_IDENTIFIER = __BUNDLE_ID__.watchkitapp;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SDKROOT = watchos;
+                SKIP_INSTALL = YES;
+                SUPPORTED_PLATFORMS = "watchos watchsimulator";
+                TARGETED_DEVICE_FAMILY = 4;
+                WATCHOS_DEPLOYMENT_TARGET = 27.0;
+            };
+            name = Debug;
+        };
+        B0000000000000000000000A = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                __WATCH_APP_ICON__
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 1;
+                GENERATE_INFOPLIST_FILE = YES;
+                INFOPLIST_KEY_CFBundleDisplayName = __APP_NAME__;
+                INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown";
+                INFOPLIST_KEY_WKCompanionAppBundleIdentifier = __BUNDLE_ID__;
+                INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp = NO;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+                MARKETING_VERSION = 1.0;
+                PRODUCT_BUNDLE_IDENTIFIER = __BUNDLE_ID__.watchkitapp;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SDKROOT = watchos;
+                SKIP_INSTALL = YES;
+                SUPPORTED_PLATFORMS = "watchos watchsimulator";
+                TARGETED_DEVICE_FAMILY = 4;
+                WATCHOS_DEPLOYMENT_TARGET = 27.0;
+            };
+            name = Release;
+        };
+        /* App is also a macOS app, so it embeds the watch app only in its iOS builds. */
+        B0000000000000000000000B = {
+            isa = PBXCopyFilesBuildPhase;
+            buildActionMask = 2147483647;
+            dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+            dstSubfolderSpec = 16;
+            files = (B0000000000000000000000C);
+            name = "Embed Watch Content";
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        B0000000000000000000000C = { isa = PBXBuildFile; fileRef = B00000000000000000000002; platformFilter = ios; settings = { ATTRIBUTES = (RemoveHeadersOnCopy); }; };
+        B0000000000000000000000D = { isa = PBXContainerItemProxy; containerPortal = A00000000000000000000001; proxyType = 1; remoteGlobalIDString = B00000000000000000000001; remoteInfo = Watch; };
+        B0000000000000000000000E = { isa = PBXTargetDependency; platformFilter = ios; target = B00000000000000000000001; targetProxy = B0000000000000000000000D; };
+        B00000000000000000000010 = { isa = PBXContainerItemProxy; containerPortal = A00000000000000000000001; proxyType = 1; remoteGlobalIDString = A00000000000000000000021; remoteInfo = Core; };
+        B00000000000000000000011 = { isa = PBXTargetDependency; target = A00000000000000000000021; targetProxy = B00000000000000000000010; };
+        B00000000000000000000012 = { isa = PBXBuildFile; fileRef = A00000000000000000000022; };
