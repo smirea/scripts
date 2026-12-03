@@ -57,20 +57,29 @@ async function readJson<T>(
   return (body ? JSON.parse(body) : null) as T;
 }
 
+const RATE_LIMIT_RETRIES = 5;
+
 /** Garmin's official, self-serve Personal API: stable, but limited to the paths in the Swagger docs. */
 export class PersonalApi {
-  private constructor(private readonly token: string) {}
+  private token?: Promise<string>;
 
-  static async connect(): Promise<PersonalApi> {
+  private constructor(private readonly apiKey: string) {}
+
+  /** Only checks the key is set. The token is requested on the first call, so a run answered from stored chunks stays offline. */
+  static connect(): PersonalApi {
     const apiKey = env.GARMIN_PERSONAL_API_KEY;
     if (!apiKey) {
       throw new Error(
         `GARMIN_PERSONAL_API_KEY is not set. Create a key at ${PERSONAL_KEY_PAGE}, add GARMIN_PERSONAL_API_KEY='<key>' to .env.local, and run \`env-manager up\`.`,
       );
     }
+    return new PersonalApi(apiKey);
+  }
+
+  private async requestToken(): Promise<string> {
     const res = await fetch(PERSONAL_BASE_URL + PERSONAL_TOKEN_PATH, {
       method: "POST",
-      headers: { Accept: "*/*", Authorization: `ApiKey ${apiKey}` },
+      headers: { Accept: "*/*", Authorization: `ApiKey ${this.apiKey}` },
     });
     const body = await res.text();
     if (res.status === 401 || res.status === 403) {
@@ -82,14 +91,25 @@ export class PersonalApi {
       throw new Error(
         `POST ${PERSONAL_TOKEN_PATH} failed with ${res.status}: ${body.slice(0, 300)}`,
       );
-    return new PersonalApi(body.trim());
+    return body.trim();
+  }
+
+  /** Garmin allows about 100 calls in a short window and answers 429 with how long to wait. */
+  private async request(url: URL, accept?: string): Promise<Response> {
+    const token = await (this.token ??= this.requestToken());
+    for (let attempt = 0; ; attempt++) {
+      const res = await fetch(url, {
+        headers: { ...(accept ? { Accept: accept } : {}), Authorization: `Bearer ${token}` },
+      });
+      if (res.status !== 429 || attempt >= RATE_LIMIT_RETRIES) return res;
+      const body = (await res.json().catch(() => null)) as { retryInSeconds?: number } | null;
+      await Bun.sleep(((body?.retryInSeconds ?? 2) + attempt * 5) * 1000);
+    }
   }
 
   async get<T>(pathname: string, params: Params = {}): Promise<T> {
     const url = buildUrl(PERSONAL_BASE_URL, pathname, params);
-    const res = await fetch(url, {
-      headers: { Accept: "application/json", Authorization: `Bearer ${this.token}` },
-    });
+    const res = await this.request(url, "application/json");
     return readJson<T>(res, `GET ${url.pathname}${url.search} (Personal API)`, (status) =>
       status === 404
         ? ` The Personal API only serves the paths listed in ${SWAGGER_PAGE}; use --source connect for the app's other endpoints.`
@@ -101,7 +121,7 @@ export class PersonalApi {
 
   async getBytes(pathname: string, params: Params = {}): Promise<Uint8Array> {
     const url = buildUrl(PERSONAL_BASE_URL, pathname, params);
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${this.token}` } });
+    const res = await this.request(url);
     if (!res.ok) {
       const body = await res.text();
       throw new Error(

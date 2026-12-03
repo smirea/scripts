@@ -2,6 +2,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import os from "node:os";
 import path from "node:path";
 
+import { cachedJson, utcDayChunks, utcWeekChunks } from "./utils/rawCache";
+
 /**
  * The WHOOP app's own API, which serves what the developer API lacks: heart rate every 6 seconds, raw strain, and
  * per-cycle workouts. Unofficial. Logging in from a script doesn't work (2026-11-17): the Cognito proxy answers
@@ -12,6 +14,8 @@ import path from "node:path";
 export const WHOOP_APP_TOKEN_FILE = path.join(os.homedir(), ".config", "whoop", "app_tokens.json");
 
 const API_BASE = "https://api.prod.whoop.com";
+// WHOOP scores a cycle within hours of its end; two days also covers a strap that synced late.
+const SETTLE_DAYS = 2;
 const SIGN_IN_STEPS = [
   "Sign in at https://app.whoop.com (it texts a code), then in DevTools > Application > Cookies > id.whoop.com copy `whoop-auth-token`,",
   "and run `whoop-pull --app-token <token>`.",
@@ -49,13 +53,17 @@ export interface WhoopCycleDetails {
 }
 
 export class WhoopAppApi {
-  private constructor(private readonly token: AppToken) {}
+  private loaded: AppToken | undefined;
 
-  get userId(): number {
-    return this.token.userId;
+  private constructor() {}
+
+  /** The token is only read when a request is made: it lasts a day, and stored chunks need none. */
+  static connect(): WhoopAppApi {
+    return new WhoopAppApi();
   }
 
-  static connect(): WhoopAppApi {
+  private token(): AppToken {
+    if (this.loaded) return this.loaded;
     if (!existsSync(WHOOP_APP_TOKEN_FILE))
       throw new Error(`No WHOOP app token in ${WHOOP_APP_TOKEN_FILE}. ${SIGN_IN_STEPS}`);
     const token = JSON.parse(readFileSync(WHOOP_APP_TOKEN_FILE, "utf8")) as AppToken;
@@ -64,7 +72,8 @@ export class WhoopAppApi {
         `The WHOOP app token expired at ${new Date(token.expiresAt).toLocaleString()}. ${SIGN_IN_STEPS}`,
       );
     }
-    return new WhoopAppApi(token);
+    this.loaded = token;
+    return token;
   }
 
   async get<T>(pathname: string, params: Record<string, string | number> = {}): Promise<T> {
@@ -72,7 +81,7 @@ export class WhoopAppApi {
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));
     url.searchParams.set("apiVersion", "7");
     const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${this.token.accessToken}`, "User-Agent": "WHOOP/4.0" },
+      headers: { Authorization: `Bearer ${this.token().accessToken}`, "User-Agent": "WHOOP/4.0" },
     });
     const body = await res.text();
     if (!res.ok) {
@@ -90,33 +99,53 @@ export class WhoopAppApi {
     end: number,
     stepSeconds: 6 | 60 | 600 = 6,
   ): Promise<WhoopHeartRateSample[]> {
-    const response = await this.get<{ values?: { time: number; data: number | null }[] }>(
-      `/metrics-service/v1/metrics/user/${this.userId}`,
-      {
-        name: "heart_rate",
-        start: new Date(start).toISOString(),
-        end: new Date(end).toISOString(),
-        step: stepSeconds,
-        order: "t",
-      },
-    );
-    return (response.values ?? []).flatMap((value) =>
-      value.data == null ? [] : [{ time: value.time, bpm: value.data }],
-    );
+    const samples: WhoopHeartRateSample[] = [];
+    for (const chunk of utcDayChunks(
+      `whoop/app/heart-rate-${stepSeconds}s`,
+      start,
+      end,
+      SETTLE_DAYS,
+    )) {
+      const response = await cachedJson(chunk, () =>
+        this.get<{ values?: { time: number; data: number | null }[] } | null>(
+          `/metrics-service/v1/metrics/user/${this.token().userId}`,
+          {
+            name: "heart_rate",
+            start: new Date(chunk.start).toISOString(),
+            end: new Date(chunk.end).toISOString(),
+            step: stepSeconds,
+            order: "t",
+          },
+        ),
+      );
+      for (const value of response?.values ?? []) {
+        if (value.data != null && value.time >= start && value.time < end)
+          samples.push({ time: value.time, bpm: value.data });
+      }
+    }
+    return samples;
   }
 
   /** Cycles (sleep onset to sleep onset) overlapping [start, end), newest first, with their workouts. */
   async cycles(start: number, end: number): Promise<WhoopCycleDetails[]> {
-    const response = await this.get<{ records?: WhoopCycleDetails[] }>(
-      "/core-details-bff/v0/cycles/details",
-      {
-        id: this.userId,
-        startTime: new Date(start).toISOString(),
-        endTime: new Date(end).toISOString(),
-        limit: 50,
-      },
-    );
-    return response.records ?? [];
+    const byId = new Map<number, { details: WhoopCycleDetails; start: number }>();
+    for (const week of utcWeekChunks("whoop/app/cycles", start, end, SETTLE_DAYS)) {
+      const response = await cachedJson(week, () =>
+        this.get<{ records?: WhoopCycleDetails[] } | null>("/core-details-bff/v0/cycles/details", {
+          id: this.token().userId,
+          startTime: new Date(week.start).toISOString(),
+          endTime: new Date(week.end).toISOString(),
+          limit: 50,
+        }),
+      );
+      // A cycle across a week boundary is in both weeks; the later week's chunk settles after the cycle ends, so its copy wins.
+      for (const details of response?.records ?? []) {
+        const during = parseWhoopRange(details.cycle.during);
+        if (during.start < end && (during.end ?? Number.POSITIVE_INFINITY) > start)
+          byId.set(details.cycle.id, { details, start: during.start });
+      }
+    }
+    return [...byId.values()].toSorted((a, b) => b.start - a.start).map((cycle) => cycle.details);
   }
 }
 

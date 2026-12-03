@@ -17,12 +17,30 @@ import {
   type CsvValue,
   type OutputFormat,
 } from "./utils/output";
+import {
+  RAW_DATA_DIR,
+  REFRESH_OPTION,
+  cachedJson,
+  latestChunk,
+  startRawCache,
+  utcDayChunks,
+} from "./utils/rawCache";
 import { saveWhoopAppToken, WHOOP_APP_TOKEN_FILE, WhoopAppApi } from "./whoopApp";
 
 const BASE_URL = "https://api.prod.whoop.com/developer/v2";
 const AUTH_URL = "https://api.prod.whoop.com/oauth/oauth2/auth";
 const TOKEN_URL = "https://api.prod.whoop.com/oauth/oauth2/token";
 const MAX_LIMIT = 25;
+// WHOOP scores a cycle within hours of its end; two days also covers a strap that synced late.
+const SETTLE_DAYS = 2;
+const RATE_LIMIT_RETRIES = 5;
+const MAX_RATE_LIMIT_WAIT_SECONDS = 120;
+const COLLECTION_PATHS = {
+  cycles: "/cycle",
+  recovery: "/recovery",
+  sleep: "/activity/sleep",
+  workout: "/activity/workout",
+} as const;
 const DEFAULT_DAYS = 7;
 const WHOOP_SCOPE =
   "offline read:profile read:recovery read:sleep read:cycles read:workout read:body_measurement";
@@ -147,8 +165,11 @@ interface CycleState {
   endTimestamp: number | null;
 }
 
+type CollectionType = keyof typeof COLLECTION_PATHS;
+
 interface FetchOptions {
-  accessToken: string;
+  /** Asked for only when a chunk has to be pulled, so a run on stored chunks needs no token. */
+  accessToken: () => Promise<string>;
   start: Date;
   end: Date;
   limit: number;
@@ -235,7 +256,12 @@ async function runCli(): Promise<void> {
         type: "string",
         describe: "Manually set WHOOP_REFRESH_TOKEN in .env.local before fetching data",
       })
+      .option("refresh", REFRESH_OPTION)
+      .epilogue(
+        `Every raw response is kept in ${RAW_DATA_DIR}/whoop, one file per UTC day for cycles, recovery, sleep and workouts. A day pulled ${SETTLE_DAYS} days after it ended is done and never pulled again; an earlier pull is saved as <day>.partial.json and pulled again on the next run. --get and --app-get always ask WHOOP.`,
+      )
       .parseAsync();
+    startRawCache({ refresh: args.refresh });
 
     const appToken = normalizeOptionalString(args["app-token"]);
     if (args["app-token"] !== undefined && !appToken) {
@@ -274,7 +300,8 @@ async function runCli(): Promise<void> {
     const redirectUri = normalizeOptionalString(args["redirect-uri"]) ?? envRedirectUri;
     const authCode = normalizeOptionalString(args["auth-code"]);
     let refreshToken = providedRefreshToken ?? normalizeOptionalString(env.WHOOP_REFRESH_TOKEN);
-    let accessToken: string;
+    let pendingAccessToken: Promise<string> | undefined;
+    const accessToken = () => (pendingAccessToken ??= refreshStoredToken());
 
     if (authCode) {
       if (!redirectUri) {
@@ -291,7 +318,7 @@ async function runCli(): Promise<void> {
       if (!tokenResponse.refresh_token) {
         throw new Error("WHOOP auth-code exchange did not return a refresh token.");
       }
-      accessToken = tokenResponse.access_token;
+      pendingAccessToken = Promise.resolve(tokenResponse.access_token);
       refreshToken = tokenResponse.refresh_token;
       saveRefreshToken(refreshToken);
     } else if (!refreshToken) {
@@ -302,15 +329,19 @@ async function runCli(): Promise<void> {
       }
       openAuthorizationUrl(clientId, redirectUri);
       throw new Error(buildManualAuthorizationMessage(clientId, redirectUri));
-    } else {
+    } else if (providedRefreshToken) {
+      await accessToken();
+    }
+
+    async function refreshStoredToken(): Promise<string> {
       try {
         const tokenResponse = await refreshAccessToken({
           clientId,
           clientSecret,
-          refreshToken,
+          refreshToken: refreshToken!,
         });
-        accessToken = tokenResponse.access_token;
         saveRefreshToken(tokenResponse.refresh_token);
+        return tokenResponse.access_token;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (!redirectUri) {
@@ -336,7 +367,7 @@ async function runCli(): Promise<void> {
     }
 
     if (args.get) {
-      console.log(JSON.stringify(await fetchJson(args.get, accessToken), null, 2));
+      console.log(JSON.stringify(await fetchJson(args.get, await accessToken()), null, 2));
       return;
     }
 
@@ -899,31 +930,86 @@ function quoteEnvValue(value: string): string {
 async function fetchType(type: DataType, options: FetchOptions): Promise<unknown> {
   switch (type) {
     case "profile":
-      return fetchJson("/user/profile/basic", options.accessToken);
+      return cachedJson(latestChunk("whoop/developer/profile"), async () =>
+        fetchJson("/user/profile/basic", await options.accessToken()),
+      );
     case "body":
-      return fetchJson("/user/measurement/body", options.accessToken);
+      return cachedJson(latestChunk("whoop/developer/body"), async () =>
+        fetchJson("/user/measurement/body", await options.accessToken()),
+      );
+    case "recovery": {
+      // A recovery has no times of its own: WHOOP returns it when its sleep overlaps the window (checked 2026-12-03).
+      const [recoveries, sleeps] = [
+        await fetchDays("recovery", options),
+        await fetchDays("sleep", options),
+      ];
+      const sleepIds = new Set(sleeps.filter(overlaps(options)).map((sleep) => sleep.id));
+      return recoveries
+        .filter((recovery) => recovery.sleep_id == null || sleepIds.has(recovery.sleep_id))
+        .toSorted(newestFirst("created_at"));
+    }
     case "cycles":
-      return fetchCollection("/cycle", options);
-    case "recovery":
-      return fetchCollection("/recovery", options);
     case "sleep":
-      return fetchCollection("/activity/sleep", options);
     case "workout":
-      return fetchCollection("/activity/workout", options);
+      return (await fetchDays(type, options))
+        .filter(overlaps(options))
+        .toSorted(newestFirst("start"));
   }
 }
 
-async function fetchCollection(pathValue: string, options: FetchOptions): Promise<unknown[]> {
+const overlaps =
+  ({ start, end }: FetchOptions) =>
+  (record: Record<string, any>) =>
+    Date.parse(record.start) < end.getTime() &&
+    (record.end ? Date.parse(record.end) : Number.POSITIVE_INFINITY) > start.getTime();
+
+const newestFirst = (field: string) => (a: Record<string, any>, b: Record<string, any>) =>
+  String(b[field] ?? "").localeCompare(String(a[field] ?? ""));
+
+/**
+ * Every record WHOOP returns for the UTC days that cover the range, one stored chunk per day. WHOOP returns a record
+ * for every window it overlaps, so a record across midnight is in two days; the copy updated last is kept.
+ */
+async function fetchDays(
+  type: CollectionType,
+  options: FetchOptions,
+): Promise<Record<string, any>[]> {
+  const byId = new Map<unknown, Record<string, any>>();
+  for (const chunk of utcDayChunks(
+    `whoop/developer/${type}`,
+    options.start.getTime(),
+    options.end.getTime(),
+    SETTLE_DAYS,
+  )) {
+    const records = await cachedJson(chunk, () =>
+      fetchPages(COLLECTION_PATHS[type], new Date(chunk.start), new Date(chunk.end), options),
+    );
+    for (const record of records.filter(isRecord)) {
+      const id = type === "recovery" ? record.cycle_id : record.id;
+      const kept = byId.get(id);
+      if (!kept || String(record.updated_at ?? "") >= String(kept.updated_at ?? ""))
+        byId.set(id, record);
+    }
+  }
+  return [...byId.values()];
+}
+
+async function fetchPages(
+  pathValue: string,
+  start: Date,
+  end: Date,
+  options: FetchOptions,
+): Promise<unknown[]> {
   const records: unknown[] = [];
   let nextToken: string | undefined;
   do {
     const url = buildUrl(pathValue, {
-      start: options.start.toISOString(),
-      end: options.end.toISOString(),
+      start: start.toISOString(),
+      end: end.toISOString(),
       limit: options.limit,
       nextToken,
     });
-    const page = (await fetchJson(url, options.accessToken)) as {
+    const page = (await fetchJson(url, await options.accessToken())) as {
       records?: unknown[];
       next_token?: string;
       nextToken?: string;
@@ -938,13 +1024,23 @@ async function fetchCollection(pathValue: string, options: FetchOptions): Promis
 
 async function fetchJson(pathOrUrl: string, accessToken: string): Promise<unknown> {
   const url = pathOrUrl.startsWith("http") ? pathOrUrl : `${BASE_URL}${pathOrUrl}`;
-  const response = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (!response.ok) {
-    throw new Error(`WHOOP request failed: ${await formatError(response)}`);
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (response.ok) return response.json();
+    // WHOOP allows 100 requests a minute and says how long until the window resets.
+    const wait = Number(response.headers.get("x-ratelimit-reset")) || 60;
+    if (
+      response.status !== 429 ||
+      attempt >= RATE_LIMIT_RETRIES ||
+      wait > MAX_RATE_LIMIT_WAIT_SECONDS
+    ) {
+      throw new Error(`WHOOP request failed: ${await formatError(response)}`);
+    }
+    console.error(`WHOOP's request limit is reached; waiting ${wait}s before continuing.`);
+    await Bun.sleep(wait * 1000);
   }
-  return response.json();
 }
 
 function buildUrl(pathValue: string, params: Record<string, string | number | undefined>): string {

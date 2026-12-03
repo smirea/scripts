@@ -28,6 +28,18 @@ import {
 } from "./garminStrain";
 import { formatDurationMilliseconds } from "./utils/date";
 import {
+  RAW_DATA_DIR,
+  REFRESH_OPTION,
+  cachedBytes,
+  cachedJson,
+  dayChunk,
+  dropChunk,
+  latestChunk,
+  recordChunk,
+  startRawCache,
+  weekChunks,
+} from "./utils/rawCache";
+import {
   OUTPUT_FORMATS,
   formatDisplayNumber,
   parseOutputFormat,
@@ -37,8 +49,10 @@ import {
 } from "./utils/output";
 import { parseWhoopRange, WhoopAppApi } from "./whoopApp";
 
-// The tightest range cap in the Personal API spec (steps and stress); sleep and Body Battery allow 31, daily summaries a year.
-const MAX_RANGE_DAYS = 28;
+// The band syncs through the phone, so a day's readings can still arrive a day or two after it ends.
+const DAY_SETTLE_DAYS = 2;
+// Activities the band detects on its own reached Garmin Connect up to 90 hours after they ended (2026-11).
+const ACTIVITY_SETTLE_DAYS = 5;
 const ACTIVITY_PAGE_SIZE = 100;
 const PER_DAY_CONCURRENCY = 4;
 
@@ -283,13 +297,25 @@ function eachDay({ start, end }: Range): string[] {
   return days;
 }
 
-function chunkRange({ start, end }: Range): [string, string][] {
-  const chunks: [string, string][] = [];
-  for (let from = start; from <= end; from = addDays(from, MAX_RANGE_DAYS)) {
-    const to = addDays(from, MAX_RANGE_DAYS - 1);
-    chunks.push([day(from), day(to > end ? end : to)]);
-  }
-  return chunks;
+/**
+ * A date-range endpoint, pulled one stored ISO week at a time (a week is under every range cap in the Personal API
+ * spec). Whole weeks come back, so callers match records to the days they asked for.
+ */
+function weekly<T>(
+  dataset: string,
+  range: Range,
+  fetch: (from: string, to: string) => Promise<T>,
+  settleDays = DAY_SETTLE_DAYS,
+): Promise<T[]> {
+  return mapLimited(
+    weekChunks(`garmin/${dataset}`, range.start, range.end, settleDays),
+    PER_DAY_CONCURRENCY,
+    (week) => cachedJson(week, () => fetch(week.from, week.to)),
+  );
+}
+
+function daily<T>(dataset: string, date: string, fetch: () => Promise<T>): Promise<T> {
+  return cachedJson(dayChunk(`garmin/${dataset}`, date, DAY_SETTLE_DAYS), fetch);
 }
 
 async function mapLimited<T, R>(
@@ -304,22 +330,37 @@ async function mapLimited<T, R>(
   return results;
 }
 
+/** Activities that started on `startDate`..`endDate`, newest first. */
 async function fetchActivities(
   api: PersonalApi,
   startDate: string,
   endDate: string,
 ): Promise<Activity[]> {
-  const activities: Activity[] = [];
-  for (let start = 0; ; start += ACTIVITY_PAGE_SIZE) {
-    const page = await api.get<Activity[]>("/activitylist-service/activities/search/activities", {
-      start,
-      limit: ACTIVITY_PAGE_SIZE,
-      startDate,
-      endDate,
-    });
-    activities.push(...page);
-    if (page.length < ACTIVITY_PAGE_SIZE) return activities;
+  const weeks = await weekly(
+    "personal/activities",
+    { start: parseISO(startDate), end: parseISO(endDate) },
+    async (from, to) => {
+      const activities: Activity[] = [];
+      for (let start = 0; ; start += ACTIVITY_PAGE_SIZE) {
+        const page = await api.get<Activity[]>(
+          "/activitylist-service/activities/search/activities",
+          { start, limit: ACTIVITY_PAGE_SIZE, startDate: from, endDate: to },
+        );
+        activities.push(...page);
+        if (page.length < ACTIVITY_PAGE_SIZE) return activities;
+      }
+    },
+    ACTIVITY_SETTLE_DAYS,
+  );
+  const byId = new Map<number | string, Activity>();
+  for (const activity of weeks.flat()) {
+    const date = activity.startTimeLocal?.slice(0, 10);
+    if (date && date >= startDate && date <= endDate)
+      byId.set(activity.activityId ?? `${activity.startTimeLocal}`, activity);
   }
+  return [...byId.values()].toSorted((a, b) =>
+    (b.startTimeLocal ?? "").localeCompare(a.startTimeLocal ?? ""),
+  );
 }
 
 function activityRecord(activity: Activity): Record<string, CsvValue> {
@@ -335,49 +376,56 @@ function activityRecord(activity: Activity): Record<string, CsvValue> {
   };
 }
 
+/** Drops what is stored about a deleted activity, so the next run lists its week again without it. */
+function forgetActivity(activityId: number, startTimeLocal: string | null | undefined): void {
+  dropChunk(recordChunk("garmin/personal/activity-details", activityId));
+  dropChunk(recordChunk("garmin/personal/activity-fit", activityId), "zip");
+  if (!startTimeLocal) return;
+  const started = parseISO(startTimeLocal.slice(0, 10));
+  for (const week of weekChunks(
+    "garmin/personal/activities",
+    started,
+    started,
+    ACTIVITY_SETTLE_DAYS,
+  ))
+    dropChunk(week);
+}
+
 async function fetchPersonalDaily(api: PersonalApi, range: Range) {
-  const chunks = await Promise.all(
-    chunkRange(range).map(async ([from, to]) => {
-      const [summaries, sleeps, hrv, activities] = await Promise.all([
-        api.get<{ data?: DailySummary[] | null }>("/usersummary-service/v2/dailysummaries", {
-          startDate: from,
-          endDate: to,
-        }),
+  // Strain runs from one sleep onset to the next, like a WHOOP cycle, so it also needs the day after the range.
+  const nextDay = addDays(range.end, 1);
+  const hasNextDay = day(nextDay) <= day(new Date());
+  const [summaries, sleeps, hrv, activities] = await Promise.all([
+    weekly("personal/daily-summaries", range, (startDate, endDate) =>
+      api.get<{ data?: DailySummary[] | null }>("/usersummary-service/v2/dailysummaries", {
+        startDate,
+        endDate,
+      }),
+    ),
+    weekly(
+      "personal/sleep-summaries",
+      { start: range.start, end: hasNextDay ? nextDay : range.end },
+      (startDate, endDate) =>
         api.get<DailySleep[] | null>("/sleep-service/sleep/dailySleepSummariesByDate", {
-          startDate: from,
-          endDate: to,
+          startDate,
+          endDate,
         }),
-        api.get<{ hrvSummaries?: HrvSummary[] | null } | null>(
-          `/hrv-service/hrv/daily/${from}/${to}`,
-        ),
-        fetchActivities(api, from, to),
-      ]);
-      return {
-        summaries: summaries?.data ?? [],
-        sleeps: sleeps ?? [],
-        hrv: hrv?.hrvSummaries ?? [],
-        activities,
-      };
-    }),
-  );
+    ),
+    weekly("personal/hrv-summaries", range, (from, to) =>
+      api.get<{ hrvSummaries?: HrvSummary[] | null } | null>(
+        `/hrv-service/hrv/daily/${from}/${to}`,
+      ),
+    ),
+    fetchActivities(api, day(range.start), day(range.end)),
+  ]);
   // Body Battery at wake (the closest thing to WHOOP's Recovery before Training Readiness calibrates) is only in the per-day summary.
   const userSummaries = await mapLimited(eachDay(range), PER_DAY_CONCURRENCY, (calendarDate) =>
-    api
-      .get<UserSummary | null>("/usersummary-service/usersummary/daily", { calendarDate })
-      .then((summary) => ({ ...summary, calendarDate })),
+    daily("personal/user-summary", calendarDate, () =>
+      api.get<UserSummary | null>("/usersummary-service/usersummary/daily", { calendarDate }),
+    ).then((summary) => ({ ...summary, calendarDate })),
   );
-  // Strain runs from one sleep onset to the next, like a WHOOP cycle, so it also needs the day after the range.
-  const nextDay = day(addDays(range.end, 1));
-  const hasNextDay = nextDay <= day(new Date());
-  const activities = chunks.flatMap((chunk) => chunk.activities);
-  const [heartRate, nextSleeps, activityHeartRate] = await Promise.all([
-    fetchAllDayHeartRate(api, [...eachDay(range), ...(hasNextDay ? [nextDay] : [])]),
-    hasNextDay
-      ? api.get<DailySleep[] | null>("/sleep-service/sleep/dailySleepSummariesByDate", {
-          startDate: nextDay,
-          endDate: nextDay,
-        })
-      : null,
+  const [heartRate, activityHeartRate] = await Promise.all([
+    fetchAllDayHeartRate(api, [...eachDay(range), ...(hasNextDay ? [day(nextDay)] : [])]),
     mapLimited(
       activities.filter((activity) => activity.activityId != null),
       PER_DAY_CONCURRENCY,
@@ -385,26 +433,29 @@ async function fetchPersonalDaily(api: PersonalApi, range: Range) {
     ),
   ]);
   return {
-    summaries: chunks.flatMap((chunk) => chunk.summaries),
-    sleeps: chunks.flatMap((chunk) => chunk.sleeps),
-    hrv: chunks.flatMap((chunk) => chunk.hrv),
+    summaries: summaries.flatMap((week) => week?.data ?? []),
+    sleeps: sleeps.flatMap((week) => week ?? []),
+    hrv: hrv.flatMap((week) => week?.hrvSummaries ?? []),
     activities,
     userSummaries,
     heartRate,
-    nextSleeps: nextSleeps ?? [],
     activityHeartRate,
   };
+}
+
+function fetchDailyHeartRate(api: PersonalApi, date: string) {
+  return daily("personal/heart-rate", date, () =>
+    api.get<{ heartRateValues?: (number | null)[][] | null } | null>(
+      "/wellness-service/wellness/dailyHeartRate",
+      { date },
+    ),
+  );
 }
 
 /** All-day heart rate: 2-minute averages, local midnight to midnight per date. */
 async function fetchAllDayHeartRate(api: PersonalApi, dates: string[]): Promise<HeartRatePoint[]> {
   const days = await mapLimited(dates, PER_DAY_CONCURRENCY, (date) =>
-    api.get<{ heartRateValues?: (number | null)[][] | null } | null>(
-      "/wellness-service/wellness/dailyHeartRate",
-      {
-        date,
-      },
-    ),
+    fetchDailyHeartRate(api, date),
   );
   return days.flatMap((dayData) =>
     (dayData?.heartRateValues ?? []).flatMap(([time, bpm]) =>
@@ -417,10 +468,14 @@ async function fetchActivityHeartRate(
   api: PersonalApi,
   activityId: number,
 ): Promise<HeartRatePoint[]> {
-  const details = await api.get<{
-    metricDescriptors?: { key: string; metricsIndex: number }[] | null;
-    activityDetailMetrics?: { metrics: (number | null)[] }[] | null;
-  } | null>(`/activity-service/activity/${activityId}/details`, { maxChartSize: 100_000 });
+  const details = await cachedJson(
+    recordChunk("garmin/personal/activity-details", activityId),
+    () =>
+      api.get<{
+        metricDescriptors?: { key: string; metricsIndex: number }[] | null;
+        activityDetailMetrics?: { metrics: (number | null)[] }[] | null;
+      } | null>(`/activity-service/activity/${activityId}/details`, { maxChartSize: 100_000 }),
+  );
   const index = (key: string) =>
     details?.metricDescriptors?.find((descriptor) => descriptor.key === key)?.metricsIndex;
   const timeIndex = index("directTimestamp");
@@ -436,46 +491,45 @@ async function fetchActivityHeartRate(
 const HEALTH_STATUS_FIELDS = "{ calendarDate outliersCount metrics { type status value } }";
 
 async function fetchConnectDaily(api: ConnectApi, range: Range) {
-  const chunks = await Promise.all(
-    chunkRange(range).map(async ([from, to]) => {
+  const [readiness, sleepStats, maxMetrics, health] = await Promise.all([
+    weekly("connect/training-readiness", range, (from, to) =>
+      api.get<TrainingReadiness[] | null>(
+        `/metrics-service/metrics/trainingreadiness/${from}/${to}`,
+      ),
+    ),
+    weekly("connect/sleep-stats", range, (from, to) =>
+      api.get<SleepStats | null>(`/sleep-service/stats/sleep/daily/${from}/${to}`),
+    ),
+    weekly("connect/max-metrics", range, (from, to) =>
+      api.get<MaxMetrics[] | null>(`/metrics-service/metrics/maxmet/daily/${from}/${to}`),
+    ),
+    weekly("connect/health-status", range, (from, to) => {
       const days = eachDay({ start: parseISO(from), end: parseISO(to) });
-      const healthQuery = `query { ${days.map((date, index) => `d${index}: healthStatusSummary(calendarDate:"${date}") ${HEALTH_STATUS_FIELDS}`).join(" ")} }`;
-      const [readiness, sleepStats, maxMetrics, health] = await Promise.all([
-        api.get<TrainingReadiness[] | null>(
-          `/metrics-service/metrics/trainingreadiness/${from}/${to}`,
-        ),
-        api.get<SleepStats | null>(`/sleep-service/stats/sleep/daily/${from}/${to}`),
-        api.get<MaxMetrics[] | null>(`/metrics-service/metrics/maxmet/daily/${from}/${to}`),
-        api.graphql<Record<string, HealthStatus | null>>(healthQuery),
-      ]);
-      return {
-        readiness: readiness ?? [],
-        sleepStats: sleepStats?.individualStats ?? [],
-        maxMetrics: maxMetrics ?? [],
-        health: Object.values(health ?? {}).filter(
-          (status): status is HealthStatus => status != null,
-        ),
-      };
+      return api.graphql<Record<string, HealthStatus | null>>(
+        `query { ${days.map((date, index) => `d${index}: healthStatusSummary(calendarDate:"${date}") ${HEALTH_STATUS_FIELDS}`).join(" ")} }`,
+      );
     }),
-  );
+  ]);
   // Training Readiness entries mostly leave acuteLoad null; the per-day training status always has it.
   const trainingStatus = await mapLimited(eachDay(range), PER_DAY_CONCURRENCY, (date) =>
-    api
-      .get<TrainingStatus | null>(`/metrics-service/metrics/trainingstatus/aggregated/${date}`)
-      .then((status) => {
-        const devices = Object.values(
-          status?.mostRecentTrainingStatus?.latestTrainingStatusData ?? {},
-        );
-        const data = devices.find((device) => device.primaryTrainingDevice) ?? devices[0];
-        return { date, load: data?.calendarDate === date ? data.acuteTrainingLoadDTO : null };
-      }),
+    daily("connect/training-status", date, () =>
+      api.get<TrainingStatus | null>(`/metrics-service/metrics/trainingstatus/aggregated/${date}`),
+    ).then((status) => {
+      const devices = Object.values(
+        status?.mostRecentTrainingStatus?.latestTrainingStatusData ?? {},
+      );
+      const data = devices.find((device) => device.primaryTrainingDevice) ?? devices[0];
+      return { date, load: data?.calendarDate === date ? data.acuteTrainingLoadDTO : null };
+    }),
   );
   return {
     trainingStatus,
-    readiness: chunks.flatMap((chunk) => chunk.readiness),
-    sleepStats: chunks.flatMap((chunk) => chunk.sleepStats),
-    maxMetrics: chunks.flatMap((chunk) => chunk.maxMetrics),
-    health: chunks.flatMap((chunk) => chunk.health),
+    readiness: readiness.flatMap((week) => week ?? []),
+    sleepStats: sleepStats.flatMap((week) => week?.individualStats ?? []),
+    maxMetrics: maxMetrics.flatMap((week) => week ?? []),
+    health: health
+      .flatMap((week) => Object.values(week ?? {}))
+      .filter((status): status is HealthStatus => status != null),
   };
 }
 
@@ -595,7 +649,7 @@ function buildRows(
   }
 
   const sleepOnsets = new Map(
-    [...personal.sleeps, ...personal.nextSleeps].flatMap((sleep) =>
+    personal.sleeps.flatMap((sleep) =>
       sleep.sleepStartTimestampGMT
         ? [[sleep.calendarDate, sleep.sleepStartTimestampGMT] as const]
         : [],
@@ -728,43 +782,44 @@ function samples(rows: unknown[][] | null | undefined, valueIndex = 1): Sample[]
 
 async function fetchIntraday(personal: PersonalApi, connect: ConnectApi | null, date: string) {
   const [heartRate, hrv, bbReports, stress, respiration, sleep] = await Promise.all([
-    personal.get<{ heartRateValues?: number[][] | null } | null>(
-      "/wellness-service/wellness/dailyHeartRate",
-      { date },
-    ),
-    personal.get<{ hrvReadings?: { hrvValue: number; readingTimeLocal: string }[] | null } | null>(
-      `/hrv-service/hrv/${date}`,
+    fetchDailyHeartRate(personal, date),
+    daily("personal/hrv-readings", date, () =>
+      personal.get<{
+        hrvReadings?: { hrvValue: number; readingTimeLocal: string }[] | null;
+      } | null>(`/hrv-service/hrv/${date}`),
     ),
     connect
       ? null
-      : personal.get<BodyBatteryReport[] | null>(
-          "/wellness-service/wellness/bodyBattery/reports/daily",
-          {
-            startDate: date,
-            endDate: date,
-          },
+      : daily("personal/body-battery", date, () =>
+          personal.get<BodyBatteryReport[] | null>(
+            "/wellness-service/wellness/bodyBattery/reports/daily",
+            { startDate: date, endDate: date },
+          ),
         ),
     connect
-      ? connect.get<{
-          stressValuesArray?: number[][] | null;
-          bodyBatteryValuesArray?: unknown[][] | null;
-        } | null>(`/wellness-service/wellness/dailyStress/${date}`)
-      : null,
-    connect
-      ? connect.get<{ respirationValuesArray?: number[][] | null } | null>(
-          `/wellness-service/wellness/daily/respiration/${date}`,
+      ? daily("connect/daily-stress", date, () =>
+          connect.get<{
+            stressValuesArray?: number[][] | null;
+            bodyBatteryValuesArray?: unknown[][] | null;
+          } | null>(`/wellness-service/wellness/dailyStress/${date}`),
         )
       : null,
     connect
-      ? connect.get<{
-          sleepLevels?: { startGMT: string; endGMT: string; activityLevel: number }[] | null;
-          wellnessEpochSPO2DataDTOList?:
-            | { epochTimestamp: string; spo2Reading?: number | null }[]
-            | null;
-        } | null>("/sleep-service/sleep/dailySleepData", {
-          date,
-          nonSleepBufferMinutes: 60,
-        })
+      ? daily("connect/respiration", date, () =>
+          connect.get<{ respirationValuesArray?: number[][] | null } | null>(
+            `/wellness-service/wellness/daily/respiration/${date}`,
+          ),
+        )
+      : null,
+    connect
+      ? daily("connect/sleep-data", date, () =>
+          connect.get<{
+            sleepLevels?: { startGMT: string; endGMT: string; activityLevel: number }[] | null;
+            wellnessEpochSPO2DataDTOList?:
+              | { epochTimestamp: string; spo2Reading?: number | null }[]
+              | null;
+          } | null>("/sleep-service/sleep/dailySleepData", { date, nonSleepBufferMinutes: 60 }),
+        )
       : null,
   ]);
   const bodyBattery = stress
@@ -1102,8 +1157,12 @@ const cli = createScript("garmin")
       `  personal: Garmin's official Personal API. Needs GARMIN_PERSONAL_API_KEY, created at ${PERSONAL_KEY_PAGE} (expires after 30 days to 1 year).`,
       "  connect:  the Connect app's own API, for what the Personal API lacks (intraday stress, Training Readiness, Health Status, skin temp, VO2 max).",
       `            Unofficial. Needs GARMIN_CREDENTIALS (email:password); tokens live in ${CONNECT_TOKEN_FILE} and refresh themselves.`,
+      "",
+      `Every raw response is kept in ${RAW_DATA_DIR}/garmin, one file per day, ISO week, or activity. A chunk pulled ${DAY_SETTLE_DAYS} days after its period ended (${ACTIVITY_SETTLE_DAYS} for activity lists) is done and never pulled again; an earlier pull is saved as <chunk>.partial.json and pulled again on the next run. The raw and graphql commands always ask Garmin.`,
     ].join("\n"),
   )
+  .option("refresh", REFRESH_OPTION)
+  .middleware((argv) => startRawCache({ refresh: argv.refresh }))
   .command(
     ["daily", "$0"],
     "One row per day: sleep, restorative sleep, HRV, resting HR, readiness, Body Battery, WHOOP-style strain (estimated from heart rate, sleep onset to next sleep onset), stress, steps, and activities",
@@ -1136,7 +1195,7 @@ const cli = createScript("garmin")
     async (argv) => {
       const outputFormat = parseOutputFormat(argv.format);
       const range = resolveRange(argv);
-      const [personal, connect] = await Promise.all([PersonalApi.connect(), connectOrWarn()]);
+      const [personal, connect] = [PersonalApi.connect(), await connectOrWarn()];
       const [personalData, connectData] = await Promise.all([
         fetchPersonalDaily(personal, range),
         connect
@@ -1181,7 +1240,7 @@ const cli = createScript("garmin")
     async (argv) => {
       const outputFormat = parseOutputFormat(argv.format);
       const date = argv.date ? day(parseDay(argv.date, "date")) : day(new Date());
-      const [personal, connect] = await Promise.all([PersonalApi.connect(), connectOrWarn()]);
+      const [personal, connect] = [PersonalApi.connect(), await connectOrWarn()];
       renderIntraday(await fetchIntraday(personal, connect, date), outputFormat);
     },
   )
@@ -1205,8 +1264,12 @@ const cli = createScript("garmin")
         }),
     async (argv) => {
       const outputFormat = parseOutputFormat(argv.format);
-      const personal = await PersonalApi.connect();
-      const zip = await personal.getBytes(`/download-service/files/activity/${argv.activityId}`);
+      const personal = PersonalApi.connect();
+      const zip = await cachedBytes(
+        recordChunk("garmin/personal/activity-fit", argv.activityId),
+        "zip",
+        () => personal.getBytes(`/download-service/files/activity/${argv.activityId}`),
+      );
       renderActivityFit(parseActivityZip(argv.activityId, zip), outputFormat);
     },
   )
@@ -1223,10 +1286,11 @@ const cli = createScript("garmin")
       }),
     async (argv) => {
       const outputFormat = parseOutputFormat(argv.format);
+      const personal = PersonalApi.connect();
       const zones =
-        (await (
-          await PersonalApi.connect()
-        ).get<HeartRateZoneConfig[] | null>("/biometric-service/heartRateZones/v2")) ?? [];
+        (await cachedJson(latestChunk("garmin/personal/heart-rate-zones"), () =>
+          personal.get<HeartRateZoneConfig[] | null>("/biometric-service/heartRateZones/v2"),
+        )) ?? [];
       if (outputFormat === "json") return void writeJson(zones);
       const records = zones.map((z) => ({
         sport: z.sport ?? "",
@@ -1260,9 +1324,10 @@ const cli = createScript("garmin")
     async (argv) => {
       const outputFormat = parseOutputFormat(argv.format);
       const date = argv.date ? day(parseDay(argv.date, "date")) : day(new Date());
-      const data = await (
-        await PersonalApi.connect()
-      ).get<FitnessAge | null>(`/fitnessage-service/fitnessage/v2/${date}`);
+      const personal = PersonalApi.connect();
+      const data = await daily("personal/fitness-age", date, () =>
+        personal.get<FitnessAge | null>(`/fitnessage-service/fitnessage/v2/${date}`),
+      );
       if (outputFormat === "json") return void writeJson(data);
       const rows: Record<string, CsvValue>[] = [
         {
@@ -1308,7 +1373,11 @@ const cli = createScript("garmin")
       const outputFormat = parseOutputFormat(argv.format);
       const date = argv.date ? day(parseDay(argv.date, "date")) : day(new Date());
       const connect = await ConnectApi.connect();
-      const zip = await connect.getBytes(`/download-service/files/wellness/${date}`);
+      const zip = await cachedBytes(
+        dayChunk("garmin/connect/wellness-fit", date, DAY_SETTLE_DAYS),
+        "zip",
+        () => connect.getBytes(`/download-service/files/wellness/${date}`),
+      );
       renderWellnessFit(parseWellnessZip(date, zip), outputFormat);
     },
   )
@@ -1345,11 +1414,7 @@ const cli = createScript("garmin")
       const outputFormat = parseOutputFormat(argv.format);
       const range = resolveRange(argv);
       const whoop = WhoopAppApi.connect();
-      const { rows, timelines } = await fetchStrainComparison(
-        await PersonalApi.connect(),
-        whoop,
-        range,
-      );
+      const { rows, timelines } = await fetchStrainComparison(PersonalApi.connect(), whoop, range);
       if (outputFormat === "json") return void writeJson({ rows, timelines });
       if (outputFormat !== "table")
         return void process.stdout.write(renderCsvRecords(rows, COMPARE_COLUMNS));
@@ -1416,8 +1481,7 @@ const cli = createScript("garmin")
         ),
     async (argv) => {
       const params = parseParams(argv.param);
-      const api =
-        argv.source === "connect" ? await ConnectApi.connect() : await PersonalApi.connect();
+      const api = argv.source === "connect" ? await ConnectApi.connect() : PersonalApi.connect();
       writeJson(await api.get(argv.path, params));
     },
   )
@@ -1478,7 +1542,7 @@ const cli = createScript("garmin")
     async (argv) => {
       const range = resolveRange(argv);
       const activities = await fetchActivities(
-        await PersonalApi.connect(),
+        PersonalApi.connect(),
         day(range.start),
         day(range.end),
       );
@@ -1517,6 +1581,7 @@ const cli = createScript("garmin")
           continue;
         }
         await api.delete(`/activity-service/activity/${id}`);
+        forgetActivity(id, activity.summaryDTO?.startTimeLocal);
         console.log(`Deleted ${label}`);
       }
     },
