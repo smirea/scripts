@@ -11,7 +11,14 @@ const BREW_ENV = {
   HOMEBREW_NO_ENV_HINTS: "1",
   HOMEBREW_NO_INSTALL_CLEANUP: "1",
 };
-const TAILSCALE_SERVICE = "system/homebrew.mxcl.tailscale";
+/** Newer Homebrew labels services `sh.brew.<formula>`; a Mac whose service was set up before that keeps `homebrew.mxcl.<formula>`. */
+function tailscaleService() {
+  const label = ["sh.brew.tailscale", "homebrew.mxcl.tailscale"].find((candidate) =>
+    existsSync(`/Library/LaunchDaemons/${candidate}.plist`),
+  );
+  if (!label) throw new Error("no Homebrew tailscale LaunchDaemon in /Library/LaunchDaemons");
+  return `system/${label}`;
+}
 const CODEX_APP = "/Applications/Codex.app";
 const SKILLS_SETUP = path.join(home, "code/ai-files/setup-skills.ts");
 
@@ -185,7 +192,7 @@ function tailscale(dryRun: boolean): string[] {
     env: BREW_ENV,
   });
   if (!outdated && installedVersion() === running) return [`tailscale ${running} is current`];
-  const restart = ["/bin/launchctl", "kickstart", "-k", TAILSCALE_SERVICE];
+  const restart = ["/bin/launchctl", "kickstart", "-k", tailscaleService()];
   if (!canSudo(restart)) {
     needsPerson(
       `tailscale ${running} needs ${outdated ? "an upgrade and " : ""}a daemon restart, which needs a passwordless sudo rule; run \`${sudoRule("tailscale", restart.join(" "))}\``,
