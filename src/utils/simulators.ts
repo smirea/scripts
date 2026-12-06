@@ -35,7 +35,12 @@ const IDLE_MS = 15 * 60_000;
 
 const simctl = (...args: string[]) => run(["xcrun", "simctl", ...args]);
 
+let simctlFound: boolean | undefined;
+/** A Mac with only the command line tools has no `simctl`, so it has no simulators to list, stop or delete. */
+const hasSimctl = () => (simctlFound ??= spawnSync("xcrun", ["--find", "simctl"]).status === 0);
+
 export function devices(): Device[] {
+  if (!hasSimctl()) return [];
   const { devices } = JSON.parse(simctl("list", "devices", "--json")) as {
     devices: Record<string, Omit<Device, "runtime">[]>;
   };
@@ -114,6 +119,7 @@ export const simulatorName = (worktree: string, n?: number) =>
   `${basename(worktree).replaceAll(/[^\w.-]/g, "-")}${n ? `-${n}` : ""}`;
 
 export function pairedWatches(phone: Device): string[] {
+  if (!hasSimctl()) return [];
   const { pairs } = JSON.parse(simctl("list", "pairs", "--json")) as {
     pairs: Record<string, { watch: { udid: string }; phone: { udid: string } }>;
   };
@@ -152,6 +158,10 @@ export function ensure(worktree: string, n?: number): Device {
     (device) => device.name === name && isPhone(device) && !takenByOther(device),
   );
   if (existing) return existing;
+  if (!hasSimctl())
+    throw new Error(
+      "This Mac has no Xcode, so it cannot create an iOS simulator. Install Xcode and run `sudo xcode-select -s /Applications/Xcode.app`, or run this on a Mac that has it.",
+    );
   const { runtimes } = JSON.parse(simctl("list", "runtimes", "--json")) as {
     runtimes: {
       identifier: string;
