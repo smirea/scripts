@@ -65,8 +65,10 @@ class Api {
             body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
         });
         if (res.ok) return res;
-        const hint =
-          res.status === 401
+        const quotaTripped = res.status === 503 && res.headers.has("x-quota-tripped");
+        const hint = quotaTripped
+          ? `; daily quota tripped (${res.headers.get("x-quota-tripped")}); retry after ${res.headers.get("retry-after") ?? "UTC midnight"}s`
+          : res.status === 401
             ? `; the token may be stale: run \`env-manager down\` in ${repoRoot}`
             : res.status === 404
               ? "; check the id with `procrastimate tasks <project>`, or the path with `procrastimate GET /docs/agent`"
@@ -76,7 +78,7 @@ class Api {
         const error = new Error(
           `${method} ${pathname}: ${res.status} ${errorBody(await res.text())}${hint}`,
         );
-        if (method !== "GET" || attempt >= 3 || res.status < 500)
+        if (method !== "GET" || attempt >= 3 || res.status < 500 || quotaTripped)
           throw Object.assign(error, { final: true });
       } catch (error) {
         if (method !== "GET" || attempt >= 3 || (error as { final?: boolean }).final) throw error;
@@ -89,8 +91,19 @@ class Api {
     return (await this.call(method, pathname, body)).json() as Promise<T>;
   }
 
-  view(): Promise<View> {
-    return this.json<View>("GET", "/view");
+  view(params?: {
+    tasks?: "all" | "open" | "none";
+    project?: string;
+    task?: string;
+    clients?: boolean;
+  }): Promise<View> {
+    const query = new URLSearchParams();
+    if (params?.tasks) query.set("tasks", params.tasks);
+    if (params?.project) query.set("project", params.project);
+    if (params?.task) query.set("task", params.task);
+    if (params?.clients === false) query.set("clients", "false");
+    const suffix = query.size ? `?${query.toString()}` : "";
+    return this.json<View>("GET", `/view${suffix}`);
   }
 
   async link(id: string): Promise<string> {
@@ -113,7 +126,7 @@ class Api {
   /** Comments `comment` unless a comment already starts with `key`, then completes the task; safe to rerun. */
   async complete(task: string, comment: string, key: string) {
     if (comment) await this.comment(task, comment, key);
-    const open = findTask(await this.view(), task).completedAt === null;
+    const open = findTask(await this.view({ task, clients: false }), task).completedAt === null;
     const completion = `/tasks/complete?id=${task}`;
     if (open && !this.skip(describeRequest("POST", completion)))
       await this.call("POST", completion);
@@ -252,7 +265,7 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
           describe: "Only tasks in this section (name or id), judged by a subtask's root.",
         }),
     async (argv) => {
-      const view = await new Api().view();
+      const view = await new Api().view({ tasks: "open", clients: false });
       const names = (list: Named[]) => new Map(list.map((x) => [x.id, x.name]));
       const labels = names(view.labels);
       const sections = names(view.sections);
@@ -293,7 +306,11 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
         }),
     async (argv) => {
       const known = readFileSync(argv.file, "utf8");
-      for (const t of openTasks(await new Api().view(), argv.project, argv.section))
+      for (const t of openTasks(
+        await new Api().view({ tasks: "open", clients: false }),
+        argv.project,
+        argv.section,
+      ))
         if (!known.includes(t.id.slice(0, 8))) console.log(t.id);
     },
   )
@@ -344,7 +361,10 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
         }),
     async (argv) => {
       const api = new Api();
-      const { attachments } = findTask(await api.view(), argv.task);
+      const { attachments } = findTask(
+        await api.view({ task: argv.task, clients: false }),
+        argv.task,
+      );
       mkdirSync(argv.dir, { recursive: true });
       let n = 0;
       for (const { id, name, bytes = 0 } of attachments) {
@@ -389,8 +409,9 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
         .option("dry-run", dryRun),
     async (argv) => {
       const api = new Api(argv.dryRun);
-      const view = await api.view();
+      const bulk = argv.tasks.length > 10 ? await api.view({ clients: false }) : null;
       for (const id of argv.tasks) {
+        const view = bulk ?? (await api.view({ task: id, clients: false }));
         const task = findTask(view, id);
         console.log(
           argv.public ? `[${escapeTitle(task.title)}](${await api.link(id)})` : taskRef(task),
@@ -425,7 +446,7 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
         }),
     async (argv) => {
       const api = new Api(argv.dryRun);
-      const view = await api.view();
+      const view = await api.view({ task: argv.task, clients: false });
       const ids = new Set(findTask(view, argv.task).labelIds);
       for (const name of argv.add) ids.add(labelId(view, name));
       for (const name of argv.remove) ids.delete(labelId(view, name));
@@ -488,11 +509,11 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
         .option("dry-run", dryRun),
     async (argv) => {
       const api = new Api(argv.dryRun);
-      const view = await api.view();
+      const view = await api.view({ tasks: "open", clients: false });
       const pid = projectId(view, argv.project);
       const sid = argv.section === undefined ? undefined : sectionId(view, pid, argv.section);
-      const find = async () =>
-        (await api.view()).tasks.find(
+      const findIn = (current: View) =>
+        current.tasks.find(
           (t) => t.projectId === pid && t.title === argv.title && t.completedAt === null,
         )?.id;
       const body = {
@@ -502,11 +523,13 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
         ...(sid && { sectionId: sid }),
         ...(argv.parent && { parentId: argv.parent }),
       };
-      const existing = await find();
+      const existing = findIn(view);
       if (existing || !api.skip(describeRequest("POST", "/tasks", body))) {
         const post = async () => (await api.json<{ id: string }>("POST", "/tasks", body)).id;
+        const reload = async () =>
+          findIn(await api.view({ tasks: "open", project: pid, clients: false }));
         // A failed POST may still have created the task, so look again before the one retry.
-        const id = existing ?? (await post().catch(find)) ?? (await post());
+        const id = existing ?? (await post().catch(reload)) ?? (await post());
         console.log(`${id} ${taskRef({ id, title: argv.title })}`);
       }
       api.report();
@@ -531,7 +554,7 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
         .option("dry-run", dryRun),
     async (argv) => {
       const api = new Api(argv.dryRun);
-      const view = await api.view();
+      const view = await api.view({ tasks: "none" });
       const pid = projectId(view, argv.project);
       const has = (name: string) =>
         view.sections.some(
@@ -599,7 +622,7 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
               .option("dry-run", dryRun),
           async (argv) => {
             const api = new Api(argv.dryRun);
-            const view = await api.view();
+            const view = await api.view({ tasks: "none" });
             const projectIds = argv.projects.map((p) => projectId(view, p));
             if (argv.section.length && projectIds.length !== 1)
               throw new Error("--section needs exactly one project, the one the sections are in");
