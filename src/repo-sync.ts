@@ -282,14 +282,20 @@ async function runSync(options: {
 
 async function inventory(): Promise<Inventory> {
   // Only ~/code: launchd jobs can't read TCC-protected folders like ~/Documents, and git calls there hang on the privacy prompt.
-  const roots = readdirSync(ROOT, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && existsSync(path.join(ROOT, entry.name, ".git")))
-    .map((entry) => path.join(ROOT, entry.name));
+  // A folder that is not a repo groups repos one level down, like the ~/code/<owner>/<repo> that `setup-new-app --name owner/repo` makes.
+  const isRepo = (dir: string) => existsSync(path.join(dir, ".git"));
+  const subdirectories = (dir: string) =>
+    readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(dir, entry.name));
+  const roots = subdirectories(ROOT).flatMap((dir) =>
+    isRepo(dir) ? [dir] : subdirectories(dir).filter(isRepo),
+  );
 
   const repos: Repo[] = [];
   const remoteless: Inventory["remoteless"] = [];
   await pool(roots, async (root) => {
-    const name = path.basename(root);
+    const name = path.relative(ROOT, root);
     const remote = await exec(["git", "-C", root, "remote", "get-url", "origin"]);
     const parsed = remote.code === 0 ? parseRemote(remote.stdout) : undefined;
     const upstream = await exec(["git", "-C", root, "remote", "get-url", "upstream"]);

@@ -45,6 +45,8 @@ type SwiftTarget = (typeof swiftTargets)[number];
 
 interface ScaffoldArgs {
   name: string;
+  /** The GitHub account or organization from an `owner/name` --name; the app nests under a folder named after it. */
+  owner?: string;
   path: string;
   type: AppType;
   repo: RepoType;
@@ -68,6 +70,26 @@ function normalizeArgv(argv: string[]) {
     }
   }
   return normalized;
+}
+
+function parseName(value: string): Pick<ScaffoldArgs, "name" | "owner"> {
+  const parts = value.split("/");
+  if (parts.length === 1) return { name: value };
+  const [owner, name] = parts;
+  if (
+    parts.length !== 2 ||
+    !owner ||
+    !name ||
+    !/^[A-Za-z0-9-]+$/.test(owner) ||
+    !/^[A-Za-z0-9._-]+$/.test(name) ||
+    name === "." ||
+    name === ".."
+  ) {
+    throw new Error(
+      `--name "${value}" must be a folder name or owner/name, e.g. my-app or my-org/my-app`,
+    );
+  }
+  return { owner, name };
 }
 
 const assetFilePath = (file: string) => path.join(import.meta.dir, "files", file);
@@ -446,7 +468,8 @@ function assertNoUnreplacedTokens(directory: string) {
 }
 
 function scaffoldApp(args: ScaffoldArgs) {
-  const root = path.resolve(args.path, args.name);
+  const root = path.resolve(args.path, args.owner ?? "", args.name);
+  const repository = args.owner ? `${args.owner}/${args.name}` : args.name;
   const hasClientServer = args.type === "client-server" || args.type === "monorepo-swift";
   const hasBunScaffold = args.type !== "swift" && args.type !== "empty";
   const hasCi = args.type !== "empty";
@@ -471,7 +494,7 @@ function scaffoldApp(args: ScaffoldArgs) {
   const existingRepo: { sshUrl: string; defaultBranchRef: { name: string } | null } | undefined =
     overwriteExistingRepo
       ? JSON.parse(
-          cmd(`gh repo view ${shellQuote(args.name)} --json sshUrl,defaultBranchRef`, {
+          cmd(`gh repo view ${shellQuote(repository)} --json sshUrl,defaultBranchRef`, {
             stdio: "pipe",
             encoding: "utf8",
           }).toString(),
@@ -485,7 +508,7 @@ function scaffoldApp(args: ScaffoldArgs) {
     type: args.type,
     repo: args.repo,
     branch,
-    owner: existingRepo?.sshUrl.match(/github\.com[:/]([^/]+)\//)?.[1],
+    owner: args.owner ?? existingRepo?.sshUrl.match(/github\.com[:/]([^/]+)\//)?.[1],
     overwrite: overwriteExistingRepo,
     npmName: args.npmName,
     domain: args.domain,
@@ -509,7 +532,7 @@ function scaffoldApp(args: ScaffoldArgs) {
       console.log(`[dry-run] GitHub: force-push to ${existingRepo.sshUrl} (${branch})`);
     } else {
       console.log(
-        `[dry-run] GitHub: create ${args.repo} repo ${args.name} and invite AI collaborator`,
+        `[dry-run] GitHub: create ${args.repo} repo ${repository} and invite AI collaborator`,
       );
     }
     const extraTargets = resolveSwiftTargets(args);
@@ -798,12 +821,12 @@ function scaffoldApp(args: ScaffoldArgs) {
     if (existingRepo) {
       cmd(`git remote add origin ${shellQuote(existingRepo.sshUrl)}`);
     } else {
-      cmd(`gh repo create ${shellQuote(args.name)} --${args.repo} --source=. --remote=origin`);
+      cmd(`gh repo create ${shellQuote(repository)} --${args.repo} --source=. --remote=origin`);
     }
     const manual = plan ? connectGithubActions(plan, { interactive: !!process.stdin.isTTY }) : [];
     cmd(`git push ${overwriteExistingRepo ? "--force " : ""}-u origin ${shellQuote(branch)}`);
     if (!overwriteExistingRepo) {
-      const inviteAiCommand = getInviteAiCommand(args.name);
+      const inviteAiCommand = getInviteAiCommand(repository);
       if (inviteAiCommand) cmd(inviteAiCommand);
     }
     if (plan) {
@@ -828,7 +851,8 @@ if (import.meta.main) {
             alias: "n",
             type: "string",
             demandOption: true,
-            describe: "folder and app name",
+            describe:
+              "folder and app name; owner/name creates the GitHub repo under that account or organization and nests the folder at <path>/owner/name",
           })
           .option("path", {
             alias: "p",
@@ -897,7 +921,7 @@ if (import.meta.main) {
           }),
       (argv) => {
         scaffoldApp({
-          name: argv.name,
+          ...parseName(argv.name),
           path: argv.path,
           type: argv.type as AppType,
           repo: argv.repo as RepoType,

@@ -122,7 +122,8 @@ async function parseCliArgs(): Promise<CliArgs> {
     .option("owner", {
       type: "string",
       default: DEFAULT_OWNER,
-      describe: "GitHub account that owns the repositories to update",
+      describe:
+        "GitHub account that owns the repositories to update and sends the invites; --repos may also name owner/repo in organizations it administers",
     })
     .option("ai", {
       type: "string",
@@ -218,9 +219,6 @@ function acceptPendingInvitations(
 ): GithubInvitation[] {
   const candidateNames = new Set(repos.map((repo) => repo.full_name));
   const invitations = listUserInvitations(aiToken).filter((invitation) => {
-    if (invitation.repository.owner.login !== args.owner) {
-      return false;
-    }
     return candidateNames.has(invitation.repository.full_name);
   });
 
@@ -332,7 +330,8 @@ function printRepoList(args: CliArgs, cutoff: Date, repos: GithubRepo[]): void {
     args.repos.length > 0
       ? `matching --repos ${args.repos.join(", ")}`
       : `created since ${formatDate(cutoff)}`;
-  console.log(`Found ${repos.length} ${args.owner} repos ${scope} (${flags.join(", ")}).`);
+  const owner = args.repos.length > 0 ? "" : `${args.owner} `;
+  console.log(`Found ${repos.length} ${owner}repos ${scope} (${flags.join(", ")}).`);
   for (const repo of repos) {
     console.log(`repo    ${repo.full_name} created ${formatDate(new Date(repo.created_at))}`);
   }
@@ -405,9 +404,6 @@ function acceptInvitation(aiToken: string, invitationId: number): void {
 
 function getOwnerRepo(ownerToken: string, owner: string, repoArg: string): GithubRepo {
   const [repoOwner, repoName] = parseRepoArg(owner, repoArg);
-  if (repoOwner !== owner) {
-    throw new Error(`--repos entry ${repoArg} belongs to ${repoOwner}, but --owner is ${owner}.`);
-  }
   return ghApiJson<GithubRepo>(
     ownerToken,
     `/repos/${encodePath(repoOwner)}/${encodePath(repoName)}`,
