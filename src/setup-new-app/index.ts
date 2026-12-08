@@ -47,6 +47,10 @@ interface ScaffoldArgs {
   name: string;
   /** The GitHub account or organization from an `owner/name` --name; the app nests under a folder named after it. */
   owner?: string;
+  /** Names the account-wide resources (env-manager project, Worker, localhost, domain, default bundle id), which a generic folder name would collide in. */
+  slug: string;
+  bundleId: string;
+  displayName: string;
   path: string;
   type: AppType;
   repo: RepoType;
@@ -70,6 +74,22 @@ function normalizeArgv(argv: string[]) {
     }
   }
   return normalized;
+}
+
+function parseIdentity(options: {
+  name: string;
+  slug?: string;
+  bundleId?: string;
+  displayName?: string;
+}): Pick<ScaffoldArgs, "name" | "owner" | "slug" | "bundleId" | "displayName"> {
+  const { name, owner } = parseName(options.name);
+  const slug = options.slug ?? name.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(slug))
+    throw new Error(`--slug "${slug}" must be lowercase letters, numbers, and dashes`);
+  const bundleId = options.bundleId ?? bundleIdFor(slug);
+  if (!/^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(bundleId))
+    throw new Error(`--bundle-id "${bundleId}" must be a reverse-DNS id, e.g. com.example.app`);
+  return { name, owner, slug, bundleId, displayName: options.displayName ?? name };
 }
 
 function parseName(value: string): Pick<ScaffoldArgs, "name" | "owner"> {
@@ -265,7 +285,7 @@ function getClientServerNetworkConfig(args: ScaffoldArgs) {
   const port = parsePort(args.port);
   const localhost = args.localhost;
   const localhostPrefix = getLocalhostPrefix(
-    !localhost || localhost === defaultLocalhostPrefixArg ? args.name : localhost,
+    !localhost || localhost === defaultLocalhostPrefixArg ? args.slug : localhost,
   );
   if (localhostPrefix === false) {
     const clientPort = port ?? defaultClientPort;
@@ -391,8 +411,8 @@ function scaffoldSwift(args: ScaffoldArgs, plan: ActionPlan | undefined, directo
   disk.writeFile(
     projectFile,
     template
-      .replaceAll("__APP_NAME__", () => JSON.stringify(args.name))
-      .replaceAll("__BUNDLE_ID__", bundleIdFor(args.name))
+      .replaceAll("__APP_NAME__", () => JSON.stringify(args.displayName))
+      .replaceAll("__BUNDLE_ID__", () => args.bundleId)
       .replaceAll("__TESTFLIGHT_BUILD_SETTINGS__", testflightBuildSettings(plan))
       .replaceAll("__CONFIG_GROUP_CHILD__", hasConfig ? "A00000000000000000000016, " : "")
       .replaceAll(
@@ -505,6 +525,9 @@ function scaffoldApp(args: ScaffoldArgs) {
   const plan = planGithubActions({
     actions: args.githubActions,
     name: args.name,
+    slug: args.slug,
+    displayName: args.displayName,
+    bundleId: args.bundleId,
     type: args.type,
     repo: args.repo,
     branch,
@@ -538,6 +561,9 @@ function scaffoldApp(args: ScaffoldArgs) {
     const extraTargets = resolveSwiftTargets(args);
     if (extraTargets.length)
       console.log(`[dry-run] Swift targets: App, ${extraTargets.join(", ")}`);
+    if (args.type === "swift" || args.type === "monorepo-swift")
+      console.log(`[dry-run] iOS: "${args.displayName}" (${args.bundleId})`);
+    if (hasEnv) console.log(`[dry-run] env-manager project: ${args.slug}`);
     for (const line of plan ? describePlan(plan) : []) console.log(`[dry-run] ${line}`);
     return;
   }
@@ -634,7 +660,7 @@ function scaffoldApp(args: ScaffoldArgs) {
       disk.writeFile(
         ".env",
         textBlock`
-					# env-manager: ${args.name}
+					# env-manager: ${args.slug}
 					${plan?.secrets.length ? additions.header : "# env-manager local:true"}
 					# env-manager target: apps/ui format=ts path=.env.local generate=env.ts
 					# env-manager target: apps/server format=ts path=.env.local generate=src/env.ts
@@ -703,7 +729,7 @@ function scaffoldApp(args: ScaffoldArgs) {
         disk.writeFile(
           ".env",
           // Only `run` and `sync` read these values, so nothing generates a reader for them.
-          `# env-manager: ${args.name}\n# env-manager format: ts\n# env-manager generate: none\n${additions.header}\n\n${additions.body}\n`,
+          `# env-manager: ${args.slug}\n# env-manager format: ts\n# env-manager generate: none\n${additions.header}\n\n${additions.body}\n`,
         );
         disk.writeFile(
           ".gitignore",
@@ -854,6 +880,19 @@ if (import.meta.main) {
             describe:
               "folder and app name; owner/name creates the GitHub repo under that account or organization and nests the folder at <path>/owner/name",
           })
+          .option("slug", {
+            type: "string",
+            describe:
+              "name for account-wide resources: env-manager project, Cloudflare Worker, default localhost, domain, npm name and bundle id (default: name)",
+          })
+          .option("bundle-id", {
+            type: "string",
+            describe: "iOS bundle id for swift and monorepo-swift (default: com.stefan.<slug>)",
+          })
+          .option("display-name", {
+            type: "string",
+            describe: "app name on the home screen and in App Store Connect (default: name)",
+          })
           .option("path", {
             alias: "p",
             type: "string",
@@ -883,7 +922,7 @@ if (import.meta.main) {
           .option("localhost", {
             type: "string",
             describe:
-              'localias host prefix for client-server apps, defaults to app name; generated host uses .localhost; use "none" to disable',
+              'localias host prefix for client-server apps, defaults to slug; generated host uses .localhost; use "none" to disable',
           })
           .option("port", {
             type: "string",
@@ -907,11 +946,11 @@ if (import.meta.main) {
           })
           .option("npm-name", {
             type: "string",
-            describe: "npm package name for npm-publish (default: @stefan.inc/<name>)",
+            describe: "npm package name for npm-publish (default: @stefan.inc/<slug>)",
           })
           .option("domain", {
             type: "string",
-            describe: "custom domain for cloudflare-deploy (default: <name>.stf.lol)",
+            describe: "custom domain for cloudflare-deploy (default: <slug>.stf.lol)",
           })
           .option("dry-run", {
             type: "boolean",
@@ -921,7 +960,7 @@ if (import.meta.main) {
           }),
       (argv) => {
         scaffoldApp({
-          ...parseName(argv.name),
+          ...parseIdentity(argv),
           path: argv.path,
           type: argv.type as AppType,
           repo: argv.repo as RepoType,

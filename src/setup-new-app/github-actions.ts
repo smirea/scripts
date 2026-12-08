@@ -32,8 +32,8 @@ const repositorySecrets: Partial<Record<GithubAction, { names: string[]; comment
   },
 };
 
-export function bundleIdFor(name: string) {
-  return `com.stefan.${name.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
+export function bundleIdFor(slug: string) {
+  return `com.stefan.${slug}`;
 }
 
 function probe(args: string[], cwd?: string) {
@@ -45,7 +45,7 @@ const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
 
 export interface ActionPlan {
   actions: GithubAction[];
-  name: string;
+  displayName: string;
   type: string;
   branch: string;
   repository: string;
@@ -62,6 +62,9 @@ export interface ActionPlan {
 export function planGithubActions(options: {
   actions: GithubAction[];
   name: string;
+  slug: string;
+  displayName: string;
+  bundleId: string;
   type: string;
   repo: string;
   branch: string;
@@ -97,7 +100,7 @@ export function planGithubActions(options: {
 
   const plan: ActionPlan = {
     actions,
-    name: options.name,
+    displayName: options.displayName,
     type: options.type,
     branch: options.branch,
     repository: `${owner}/${options.name}`,
@@ -105,7 +108,7 @@ export function planGithubActions(options: {
   };
 
   if (actions.includes("npm-publish")) {
-    const name = options.npmName ?? `${npmScope}/${options.name}`;
+    const name = options.npmName ?? `${npmScope}/${options.slug}`;
     if (!/^(@[a-z0-9][a-z0-9-._]*\/)?[a-z0-9][a-z0-9-._]*$/.test(name))
       throw new Error(`"${name}" is not a valid npm package name. Pass --npm-name.`);
     const exists = probe(["npm", "view", name, "name"]).ok;
@@ -114,11 +117,11 @@ export function planGithubActions(options: {
     plan.npm = { name, exists };
   }
   if (actions.includes("cloudflare-deploy")) {
-    const worker = options.name.toLowerCase().replace(/[^a-z0-9-]/g, "-");
+    const worker = options.slug;
     plan.cloudflare = { domain: options.domain ?? `${worker}.${cloudflareZone}`, worker };
   }
   if (actions.includes("testflight")) {
-    const bundleId = bundleIdFor(options.name);
+    const { bundleId } = options;
     const apps = probe(["app-store-connect", "apps"]);
     if (!apps.ok) throw new Error("app-store-connect apps failed. Run it to see why, then retry.");
     plan.testflight = {
@@ -196,7 +199,7 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
       .replaceAll("__PACKAGE__", plan.npm?.name ?? "")
       .replaceAll("__DOMAIN__", plan.cloudflare?.domain ?? "")
       .replaceAll("__BUNDLE_ID__", plan.testflight?.bundleId ?? "")
-      .replaceAll("__APP_NAME__", plan.name);
+      .replaceAll("__APP_NAME__", plan.displayName);
   const ci = ".github/workflows/ci.yml";
   const docs = (folder: string) => {
     appendFile(".github/CI.md", "\n" + fill(template(`${folder}/CI.md`)));
@@ -429,7 +432,7 @@ export function connectGithubActions(
         "testflight-setup",
         bundleId,
         "--name",
-        plan.name,
+        plan.displayName,
         "--wait",
         String(wait),
       ],
@@ -437,7 +440,7 @@ export function connectGithubActions(
     );
     if (ready.exitCode === 2)
       manual.push(
-        `Create the App Store Connect app for ${bundleId} at https://appstoreconnect.apple.com/apps (+ > New App, iOS, Bundle ID ${bundleId}, SKU ${bundleId}), then run \`app-store-connect testflight-setup ${bundleId} --name ${shellQuote(plan.name)}\` and \`gh workflow run testflight.yml\`.`,
+        `Create the App Store Connect app for ${bundleId} at https://appstoreconnect.apple.com/apps (+ > New App, iOS, Bundle ID ${bundleId}, SKU ${bundleId}), then run \`app-store-connect testflight-setup ${bundleId} --name ${shellQuote(plan.displayName)}\` and \`gh workflow run testflight.yml\`.`,
       );
     else if (ready.exitCode !== 0)
       throw new Error("app-store-connect testflight-setup failed; see its output above.");
