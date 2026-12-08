@@ -707,8 +707,9 @@ function scaffoldApp(args: ScaffoldArgs) {
           concurrently: "^10.0.7",
           lefthook: "^2.2.2",
           oxlint: "^1.95.0",
-          // svelte-check-native and `bun check` type-check with TypeScript 7. @repo/ui keeps TypeScript 6 for SvelteKit, which needs the JS API TypeScript 7 lacks.
-          typescript: "^7.0.2",
+          // Bun's isolated installs hoist this version to every package without its own, and svelte-check refuses TypeScript 7.0
+          // as `typescript`. svelte-check-native type-checks with TypeScript 7 from @repo/ui's `@typescript/native`; `bun check` bundles its own.
+          typescript: "^6.0.3",
         },
       }));
       if (hasIos) {
@@ -772,7 +773,10 @@ function scaffoldApp(args: ScaffoldArgs) {
         },
       }));
       dependencies.push("phosphor-svelte", "svelte");
+      // svelte-check refuses TypeScript 7.0 as `typescript`; it type-checks with TypeScript 7 as `@typescript/native`.
+      devDependencies.splice(devDependencies.indexOf("typescript"), 1, "typescript@^6");
       devDependencies.push(
+        "@typescript/native@npm:typescript@^7",
         "@tailwindcss/vite",
         "@wxt-dev/module-svelte",
         "svelte-check-native",
