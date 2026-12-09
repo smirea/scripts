@@ -27,7 +27,7 @@
 - Every target links `Core`, which builds for iOS, macOS, and watchOS, so logic the watch or a widget shares with the app goes there.
 - `App` embeds the watch app and iOS extensions only in its iOS builds (`platformFilter = ios`), because it is also a macOS app. `Watch` embeds the watch's extensions.
 - To add a target later, use Xcode's File > New > Target and embed it in `App` (or in `Watch` for a watch extension), which Xcode's templates do. Point its synchronized folder at `Sources/<Target>`, and link `Core` if it needs it. Bundle ids extend the app's: `<app>.widgets`, `<app>.watchkitapp`, `<app>.watchkitapp.widgets`.
-- Sharing data between the app and an extension needs an App Group in each target's entitlements (`Config/<Target>.entitlements`). The launcher's simulator builds are unsigned, so entitlements, App Groups included, apply only to device builds and TestFlight.
+- Sharing data between the app and an extension needs an App Group in each target's entitlements (`Config/<Target>.entitlements`). For offline ProcrastiMate feedback (`smirea/feedback-engine`), add `group.com.stefan.shared` to `Config/App.entitlements` only (never widgets or watch extensions). Simulator builds need ad-hoc signing (`CODE_SIGN_IDENTITY=-`, not `CODE_SIGNING_ALLOWED=NO`) to embed entitlements; without it, entitlements apply only to device builds and TestFlight.
 
 # Logic and tests
 
