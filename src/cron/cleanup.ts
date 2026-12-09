@@ -19,6 +19,7 @@ import { run } from "../utils/shell";
 import { gc as simulatorGc } from "../utils/simulators";
 import { cleanRepoBuildCaches, isPathStale } from "../utils/worktreeCache";
 import { allocated, human, LOG_FILE, needsPerson, STATE_DIR, type Step } from "./steps";
+import { backupExclusions } from "./backupExclusions";
 import { cleanT3Userdata } from "./t3Userdata";
 
 const home = homedir();
@@ -56,6 +57,7 @@ export const CLEANUP_STEPS: Step[] = [
   { name: "trash", action: emptyTrash },
   { name: "t3 userdata", action: (dryRun) => cleanT3Userdata({ dryRun }) },
   { name: "package caches (weekly)", action: packageCaches },
+  { name: "time machine exclusions", action: backupExclusions },
   {
     name: "low-disk watermark",
     action: (dryRun) => reclaimDisk({ minFreeGb: DEFAULT_RECLAIM_WATERMARK_GB, dryRun }),
