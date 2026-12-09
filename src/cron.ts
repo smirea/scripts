@@ -15,6 +15,7 @@ import {
   STATE_DIR,
   type Step,
 } from "./cron/steps";
+import { spotlightExclusions } from "./cron/spotlight";
 import { UPDATE_STEPS } from "./cron/update";
 import { run } from "./utils/shell";
 
@@ -94,6 +95,12 @@ await createScript("cron")
     "Install the LaunchAgent",
     (y) => y.option("at", atOption).option("dry-run", dryRunOption),
     (argv) => install(argv.at, argv.dryRun),
+  )
+  .command(
+    "spotlight-exclusions",
+    "Add agent state and ~/code to Spotlight's privacy list (run by hand: needs sudo and a terminal with Full Disk Access)",
+    (y) => y.option("dry-run", dryRunOption),
+    (argv) => spotlightExclusions(argv.dryRun),
   )
   .command("status", "Show the last run and the schedule", {}, () => {
     const last = lastRun();

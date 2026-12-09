@@ -13,7 +13,7 @@ const appSupport = path.join(home, "Library/Application Support");
  * Agent state, caches and local model servers: rewritten constantly (SSD wear, huge hourly deltas) and nothing worth
  * restoring. Code is backed up, so ~/code and ~/worktrees are scanned for build output instead of excluded whole.
  */
-const EXCLUDED = [
+export const AGENT_PATHS = [
   "Library/Caches",
   "Library/pnpm",
   ...[
@@ -67,7 +67,7 @@ const EXCLUDED = [
   "terminals",
 ].map((entry) => path.resolve(home, entry));
 
-const CODE_ROOTS = ["code", "worktrees"].map((name) => path.join(home, name));
+export const CODE_ROOTS = ["code", "worktrees"].map((name) => path.join(home, name));
 const ALWAYS_BUILD = new Set(["node_modules"]);
 // Only excluded when git ignores them, since a repo may keep sources in a folder with one of these names.
 const IGNORED_BUILD = new Set([
@@ -100,7 +100,7 @@ const EXCLUDE_VALUE =
  * the new ones.
  */
 export function backupExclusions(dryRun: boolean): string[] {
-  const candidates = [...EXCLUDED.filter((entry) => existsSync(entry)), ...buildOutput()];
+  const candidates = [...AGENT_PATHS.filter((entry) => existsSync(entry)), ...buildOutput()];
   const missing = candidates.filter((entry) => !isExcluded(entry));
   if (!missing.length) return [`all ${candidates.length} folders are already excluded`];
   // Written directly: tmutil takes ~10s per path while backupd talks to a network destination, even batched.
