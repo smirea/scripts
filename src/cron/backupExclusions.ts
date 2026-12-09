@@ -10,64 +10,71 @@ const home = homedir();
 const appSupport = path.join(home, "Library/Application Support");
 
 /**
- * Agent state, caches and local model servers: rewritten constantly (SSD wear, huge hourly deltas) and nothing worth
- * restoring. Code is backed up, so ~/code and ~/worktrees are scanned for build output instead of excluded whole.
+ * Time Machine keeps data that cannot be recreated (agent history and settings included) and skips what a download,
+ * install or rebuild brings back. Most of these are also rewritten constantly, which bloats every hourly backup.
  */
-export const AGENT_PATHS = [
+const RECREATABLE = [
   "Library/Caches",
   "Library/pnpm",
+  "Library/Developer/CoreSimulator",
+  "Library/Developer/Xcode/DerivedData",
+  "Library/Developer/XcodeBuildMCP",
+  "Library/Containers/com.docker.docker",
   ...[
-    "Claude",
-    "Claude-3p",
-    "Codex",
-    "com.openai.codex",
-    "Cursor",
-    "Antigravity",
-    "ai.opencode.desktop",
-    "t3code",
-    "t3code-v2",
-    "t3code-backend-recovery",
-    "@agent-manager",
+    "com.apple.container",
+    "Claude/vm_bundles",
+    "Claude/claude-code",
+    "Claude/claude-code-vm",
+    "Cursor/snapshots",
     "Buzz",
-    "xyz.block.buzz.app",
-    "Grok Bot",
-    "grok-bot-computer-use",
-    "CuaDriver",
+    "FluidIntelligence/Models",
   ].map((name) => path.join(appSupport, name)),
-  ".claude",
-  ".claude-code-router",
-  ".codex",
-  ".codex-buzz",
-  ".codexbar",
-  ".cursor",
-  ".cursor-tutor",
-  ".gemini",
-  ".grok",
-  ".grokbot",
-  ".antigravity",
-  ".copilot",
-  ".agents",
-  ".agent-device",
-  ".buzz",
-  ".clawdbot",
-  ".cua",
-  ".cua-driver",
-  ".mcp-auth",
-  ".multica",
-  ".pi",
-  ".pinchtab",
-  ".supermaven",
-  ".vibetunnel",
-  ".omlx",
-  ".omlx-proxy",
+  ".cache",
+  ".npm",
+  ".bun/install/cache",
+  ".cargo/registry",
+  ".local/pipx",
+  ".tart",
+  ".ollama/models",
+  ".u2net",
+  "models",
+  ".codex/packages",
+  ".cursor/extensions",
+  ".antigravity/extensions",
+  ".gemini/antigravity-cli/bin",
+  ".grok/downloads",
+  ".grok/runtime",
+  ".grok/marketplace-cache",
+  ".grokbot/onepassword-cli",
+  ".buzz/models",
+  ".pinchtab/bin",
+  ".omlx-proxy/cache",
   ".mlx-serve",
-  ".mesh-llm",
-  ".t3",
-  "agent-tools",
-  "terminals",
+  ".t3/bin",
+  ".t3/caches",
+  ".t3/runtime",
+  ".t3/tools",
 ].map((entry) => path.resolve(home, entry));
 
-export const CODE_ROOTS = ["code", "worktrees"].map((name) => path.join(home, name));
+// Chromium and Electron cache folders, found in every app's Application Support folder and its Partitions.
+const APP_CACHES = new Set([
+  "Cache",
+  "Code Cache",
+  "GPUCache",
+  "DawnCache",
+  "DawnGraphiteCache",
+  "DawnWebGPUCache",
+  "GrShaderCache",
+  "ShaderCache",
+  "CachedData",
+  "CachedExtensionVSIXs",
+  "component_crx_cache",
+  "Crashpad",
+]);
+
+const BUILD_ROOTS = ["code", "worktrees", ".t3/worktrees", ".t3/scratch", ".cursor/worktrees"].map(
+  (name) => path.join(home, name),
+);
 const ALWAYS_BUILD = new Set(["node_modules"]);
 // Only excluded when git ignores them, since a repo may keep sources in a folder with one of these names.
 const IGNORED_BUILD = new Set([
@@ -95,12 +102,16 @@ const EXCLUDE_VALUE =
   "62706c69737430305f1011636f6d2e6170706c652e6261636b75706408000000000000010100000000000000010000000000000000000000000000001c";
 
 /**
- * Keeps agent state and build output out of Time Machine. The exclusion is an xattr on the folder itself (what
+ * Keeps recreatable data out of Time Machine. The exclusion is an xattr on the folder itself (what
  * `tmutil addexclusion` without -p sets), so a reinstalled node_modules or a rebuilt dist loses it; running nightly tags
  * the new ones.
  */
 export function backupExclusions(dryRun: boolean): string[] {
-  const candidates = [...AGENT_PATHS.filter((entry) => existsSync(entry)), ...buildOutput()];
+  const candidates = [
+    ...RECREATABLE.filter((entry) => existsSync(entry)),
+    ...appCaches(),
+    ...buildOutput(),
+  ];
   const missing = candidates.filter((entry) => !isExcluded(entry));
   if (!missing.length) return [`all ${candidates.length} folders are already excluded`];
   // Written directly: tmutil takes ~10s per path while backupd talks to a network destination, even batched.
@@ -128,7 +139,27 @@ function buildOutput(): string[] {
       else if (!entry.name.startsWith(".")) walk(full);
     }
   };
-  for (const root of CODE_ROOTS) if (existsSync(root)) walk(root);
+  for (const root of BUILD_ROOTS) if (existsSync(root)) walk(root);
+  return found;
+}
+
+function appCaches(): string[] {
+  const found: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const full = path.join(dir, entry.name);
+      if (APP_CACHES.has(entry.name)) found.push(full);
+      else if (depth < 3) walk(full, depth + 1);
+    }
+  };
+  walk(appSupport, 0);
   return found;
 }
 

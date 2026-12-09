@@ -48,7 +48,7 @@ const atOption = {
 
 await createScript("cron")
   .usage(
-    "$0 <command>\n\nThis Mac's nightly maintenance. `cleanup` removes T3 worktrees no open thread uses (with their simulators), deletes repo and idle-worktree DerivedData/.build caches untouched for a day, prunes the home-mac repo containers, caps logs, deletes /tmp entries and Xcode DerivedData untouched for a day, deletes Playwright browsers no install uses, empties the Trash, prunes stale T3 logs/artifacts and compacts statev2.sqlite while T3 Code is closed, weekly prunes the pnpm and bun caches, excludes agent state and git-ignored build output (node_modules, dist, build…) under ~/code from Time Machine, and reclaims idle worktree caches if free disk stays under 25 GB. `update` upgrades Homebrew (then empties its download cache), Tailscale, bun and its globals, npm and pnpm, the agent CLIs, the Codex app, uv tools, App Store apps, and the ai-files skills and plugins. `run` does both, then lists what needs a person (a permission or password cron lacks) with the exact fix; `install` schedules it daily at 03:14, and 10 minutes after login when the last run is over 24 hours old.",
+    "$0 <command>\n\nThis Mac's nightly maintenance. `cleanup` removes T3 worktrees no open thread uses (with their simulators), deletes repo and idle-worktree DerivedData/.build caches untouched for a day, prunes the home-mac repo containers, caps logs, deletes /tmp entries and Xcode DerivedData untouched for a day, deletes Playwright browsers no install uses, empties the Trash, prunes stale T3 logs/artifacts and compacts statev2.sqlite while T3 Code is closed, weekly prunes the pnpm and bun caches, excludes recreatable data (caches, models, VM disks, node_modules and git-ignored build output) from Time Machine, and reclaims idle worktree caches if free disk stays under 25 GB. `update` upgrades Homebrew (then empties its download cache), Tailscale, bun and its globals, npm and pnpm, the agent CLIs, the Codex app, uv tools, App Store apps, and the ai-files skills and plugins. `run` does both, then lists what needs a person (a permission or password cron lacks) with the exact fix; `install` schedules it daily at 03:14, and 10 minutes after login when the last run is over 24 hours old.",
   )
   .command(
     "run",
@@ -98,7 +98,7 @@ await createScript("cron")
   )
   .command(
     "spotlight-exclusions",
-    "Add agent state and ~/code to Spotlight's privacy list (run by hand: needs sudo and a terminal with Full Disk Access)",
+    "Add code, hidden tool/agent folders, containers and models to Spotlight's privacy list (run by hand: needs sudo and a terminal with Full Disk Access)",
     (y) => y.option("dry-run", dryRunOption),
     (argv) => spotlightExclusions(argv.dryRun),
   )

@@ -1,16 +1,75 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-
-import { AGENT_PATHS, CODE_ROOTS } from "./backupExclusions";
+import { existsSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
 
 const CONFIG = "/System/Volumes/Data/.Spotlight-V100/VolumeConfiguration.plist";
+const home = homedir();
+const appSupport = path.join(home, "Library/Application Support");
+
+/** Nothing here is something to find through Spotlight: code, tool and agent state, containers, VMs, models. */
+const NOT_SEARCHED = [
+  "code",
+  "worktrees",
+  "bin",
+  "include",
+  "lib",
+  "share",
+  "n",
+  "logs",
+  "tmp",
+  "terminals",
+  "agent-tools",
+  "container-files",
+  "models",
+  "Backups",
+  "Parallels",
+  "Library/Caches",
+  "Library/Logs",
+  "Library/Developer",
+  "Library/pnpm",
+  "Library/Containers/com.docker.docker",
+  ...[
+    "com.apple.container",
+    "Docker Desktop",
+    "Claude",
+    "Claude-3p",
+    "Codex",
+    "com.openai.codex",
+    "Cursor",
+    "Code",
+    "Code - Insiders",
+    "Antigravity",
+    "ai.opencode.desktop",
+    "t3code",
+    "t3code-v2",
+    "t3code-backend-recovery",
+    "@agent-manager",
+    "Buzz",
+    "xyz.block.buzz.app",
+    "Grok Bot",
+    "grok-bot-computer-use",
+    "CuaDriver",
+    "LM Studio",
+    "Ollama",
+    "FluidIntelligence",
+    "Postgres",
+  ].map((name) => path.join(appSupport, name)),
+].map((entry) => path.resolve(home, entry));
+
+// Every hidden folder in home is tool or agent state; the Trash stays searchable.
+function hiddenFolders() {
+  return readdirSync(home, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith(".") && entry.name !== ".Trash")
+    .map((entry) => path.join(home, entry.name));
+}
 
 /**
- * Adds agent state and all code to Spotlight's privacy list (System Settings → Spotlight → Search Privacy). The list
+ * Adds code, tool and agent state, containers and models to Spotlight's privacy list (System Settings → Spotlight → Search Privacy). The list
  * is a root-owned file that TCC also guards, so this needs sudo from a terminal with Full Disk Access; cron has neither.
  */
 export function spotlightExclusions(dryRun: boolean) {
-  const wanted = [...AGENT_PATHS, ...CODE_ROOTS].filter((entry) => existsSync(entry));
+  const wanted = [...NOT_SEARCHED.filter((entry) => existsSync(entry)), ...hiddenFolders()];
   if (spawnSync("sudo", ["-v"], { stdio: "inherit" }).status !== 0)
     throw new Error("sudo failed; rerun and enter your login password.");
   const read = sudo(["plutil", "-extract", "Exclusions", "json", "-o", "-", CONFIG]);
