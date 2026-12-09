@@ -139,11 +139,11 @@ if (import.meta.main) {
       .option("peer", {
         type: "string",
         demandOption: true,
-        describe: "SSH host of the other machine, as in ~/.ssh/config (for example mini-ts).",
+        describe: "SSH host of the other machine, as in ~/.ssh/config (for example devbox).",
       })
       .option("name", {
         type: "string",
-        default: "mini",
+        default: "devbox",
         describe: "Subdomain for the peer's routes: <project>.<name>.localhost.",
       })
       // Projects sit at 6000-6999 and agent-t3-worktree claims main + 10000 and up, so +5000 lands in the unused 11000-11999.
@@ -163,7 +163,7 @@ if (import.meta.main) {
 
   void createScript("localias-peer")
     .usage(
-      `$0 <command>\n\nServes another machine's dev servers on this one as https://<project>.<name>.localhost, through this machine's localias and one SSH tunnel. Routes come from both machines' \`localias list\`, so a project at <project>.localhost -> 6060 here is also https://<project>.mini.localhost, served by port 6060 on the peer. Every dev server listening on the peer (ports ${DEV_PORTS.min}-${DEV_PORTS.max}) is also https://<port>.<name>.localhost.`,
+      `$0 <command>\n\nServes another machine's dev servers on this one as https://<project>.<name>.localhost, through this machine's localias and one SSH tunnel. Routes come from both machines' \`localias list\`, so a project at <project>.localhost -> 6060 here is also https://<project>.<name>.localhost, served by port 6060 on the peer. Every dev server listening on the peer (ports ${DEV_PORTS.min}-${DEV_PORTS.max}) is also https://<port>.<name>.localhost.`,
     )
     .parserConfiguration({ "strip-aliased": true, "strip-dashed": true })
     .command(
@@ -184,7 +184,7 @@ if (import.meta.main) {
         command
           .option("name", {
             type: "string",
-            default: "mini",
+            default: "devbox",
             describe: "Subdomain whose aliases to remove.",
           })
           .option("dry-run", {

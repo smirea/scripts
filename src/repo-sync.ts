@@ -92,7 +92,7 @@ if (import.meta.main) {
           .option("peer", {
             type: "string",
             describe:
-              "SSH host of the other machine (for example mini-ts). Omit to sync this machine only.",
+              "SSH host of the other machine (for example devbox). Omit to sync this machine only.",
           })
           .option("exclude", {
             type: "array",
