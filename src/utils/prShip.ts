@@ -1,6 +1,5 @@
 import { spawnSync } from "node:child_process";
 
-import { LOCAL_REVIEW_MARKER, type LocalReviewStatus, type ReviewTarget } from "./prShipReview";
 import { gitEnvironment } from "./worktreeCache";
 
 const POLL_MS = 20_000;
@@ -24,15 +23,6 @@ export type Pr = {
   baseRefName: string;
   mergeable: string;
   statusCheckRollup: Check[];
-  comments: { body: string }[];
-};
-
-/** The local review pr-ship runs when the review bot can't; `prShipReview.ts` is the real one. */
-export type LocalReview = {
-  status(pr: number): LocalReviewStatus;
-  start(target: ReviewTarget): void;
-  unthreadedSeen(pr: number): boolean;
-  markUnthreadedSeen(pr: number): void;
 };
 
 export type Io = {
@@ -40,7 +30,6 @@ export type Io = {
   sleep(ms: number): Promise<void>;
   run(cmd: string[], options?: { timeoutMs?: number }): string;
   log(line: string): void;
-  localReview: LocalReview;
 };
 export type Verdict = { code: 0 | 1 | 2 | 3; message: string };
 
@@ -117,45 +106,10 @@ function checks(pr: Pr) {
   };
 }
 
-// A bot that can't review says so in a comment about a review: Codex's quota message, or another bot's usage or rate
-// limit. Requiring the review context keeps a deploy bot's rate limit from counting.
-const BOT_FAILURE =
-  /(usage limits?|quota|credits|rate limit)[\s\S]*\breviews?\b|\breviews?\b[\s\S]*(usage limits?|quota|credits|rate limit)|unable to review|\breview (failed|errored)/i;
-// Only a comment that is the retry command counts, not a bot's hint that quotes it.
-const RETRY = /^\s*@\S+ review\b/i;
-
-// Matched whole, so a later comment that only mentions a marker never hides the real one.
-const LOCAL_STATE = new RegExp(`${LOCAL_REVIEW_MARKER} (\\{.*?\\}) -->`);
-const CODEX_STATE = /codex-review-state:v1 (\{.*?\}) -->/;
-const localReviewState = (pr: Pr) =>
-  pr.comments.findLast((comment) => LOCAL_STATE.test(comment.body))?.body.match(LOCAL_STATE)?.[1];
-
 /**
- * `failed` once the review bot reports it can't review and nobody asked it to retry since; pr-ship's own local review
- * then stands in for it. The Codex summary's has_unresolved_findings never clears after the threads resolve, so
- * findings come from the threads.
- */
-function botReview(pr: Pr): "running" | "completed" | "failed" {
-  if (localReviewState(pr)) return "completed";
-  const retried = (index: number) =>
-    pr.comments.findLastIndex((comment) => RETRY.test(comment.body)) > index;
-  const summary = pr.comments.findLastIndex((comment) => CODEX_STATE.test(comment.body));
-  const state = pr.comments[summary]?.body.match(CODEX_STATE)?.[1];
-  const status = state && (JSON.parse(state).code_review as { status: string | null }).status;
-  if (status === "completed") return "completed";
-  if (status === "failed" && !retried(summary)) return "failed";
-  const failure = pr.comments.findLastIndex(
-    (comment) => !RETRY.test(comment.body) && BOT_FAILURE.test(comment.body),
-  );
-  return failure >= 0 && !retried(failure) ? "failed" : "running";
-}
-
-/**
- * Drives the current branch's open PR to a verdict. Waits for CI and for Codex's first review; Codex reviews every PR
- * on its own when it opens, so after the first review it never waits for another. When the review bot can't review, it
- * starts one local review instead, whose findings land as review threads like the bot's. The budget is a hard stop: every
- * command is killed when it would outlive it. With `once` it never waits: an agent whose T3 PR watch does the waiting
- * runs it on each wake.
+ * Drives the current branch's open PR to a verdict. Waits for CI, checks for conflicts and unresolved GitHub review
+ * threads, and merges when green. The budget is a hard stop: every command is killed when it would outlive it. With
+ * `once` it never waits: an agent whose T3 PR watch does the waiting runs it on each wake.
  */
 export async function ship(
   io: Io,
@@ -182,7 +136,7 @@ export async function ship(
           "pr",
           "view",
           "--json",
-          "number,url,state,headRefOid,baseRefName,mergeable,statusCheckRollup,comments",
+          "number,url,state,headRefOid,baseRefName,mergeable,statusCheckRollup",
         ]),
         "`gh pr view`",
       );
@@ -271,37 +225,9 @@ export async function ship(
           `Unresolved review threads:\n${threads.join("\n")}\nFix or answer each, resolve the thread, push, rerun.`,
         );
 
-      const review = botReview(pr);
-      if (review === "failed") {
-        const status = io.localReview.status(pr.number);
-        if (status.kind === "failed")
-          exit(
-            1,
-            `The local review of ${pr.url} failed:\n${status.reason}\nFix the cause if it is in this repo, then rerun to start it again.`,
-          );
-        if (status.kind === "idle") {
-          io.localReview.start({ owner, repo, number: pr.number, base: pr.baseRefName, sha: head });
-          io.log(
-            `The review bot could not review ${pr.url}, so a local review runs; it posts to the PR when done.`,
-          );
-        }
-      }
-      const local = localReviewState(pr);
-      if (local) {
-        const { unthreaded } = JSON.parse(local) as { unthreaded: number };
-        if (unthreaded && !io.localReview.unthreadedSeen(pr.number)) {
-          io.localReview.markUnthreadedSeen(pr.number);
-          exit(
-            1,
-            `The local review has findings outside the diff's lines:\n${pr.comments.findLast((comment) => LOCAL_STATE.test(comment.body))!.body}\nFix the real ones and push, then rerun.`,
-          );
-        }
-      }
       const waiting = [
         ...(all.length ? [] : ["checks to start"]),
         ...pending.map((check) => check.name),
-        ...(review === "running" ? ["Codex review"] : []),
-        ...(review === "failed" ? ["the local review (5 to 15 minutes)"] : []),
       ];
       if (!waiting.length && pr.mergeable === "MERGEABLE") {
         if (!merge) exit(0, `Ready to merge: ${pr.url}`);

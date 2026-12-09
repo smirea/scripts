@@ -1,9 +1,7 @@
 import { expect, test } from "bun:test";
 import { type Io, nonInteractiveEnv, type Pr, ship, TimeoutError } from "./prShip";
-import { LOCAL_REVIEW_MARKER } from "./prShipReview";
 
 const HEAD = "abc1234def";
-const SUMMARY_DONE = '<!-- codex-review-state:v1 {"code_review":{"status":"completed"}} -->';
 
 /**
  * A GitHub on a fake clock. `durations` maps a command prefix (`gh pr merge`) to how long it takes, so a test can
@@ -11,27 +9,20 @@ const SUMMARY_DONE = '<!-- codex-review-state:v1 {"code_review":{"status":"compl
  */
 function fakeGitHub({
   checksDoneAt = 0,
-  codexDoneAt = 0,
-  codexSummary = SUMMARY_DONE,
   durations = {},
   mergeable = "MERGEABLE",
-  localReviewTakes = 300_000,
+  unresolvedThreads = [],
 }: {
   checksDoneAt?: number;
-  codexDoneAt?: number;
-  codexSummary?: string;
   durations?: Record<string, number>;
   mergeable?: string;
-  localReviewTakes?: number;
+  unresolvedThreads?: { path: string; line: number | null; login: string; body: string }[];
 } = {}) {
   const start = Date.parse("2026-10-31T12:00:00Z");
   let now = start;
   let state = "OPEN";
   const calls: string[] = [];
   const elapsed = () => now - start;
-  const localReviews: number[] = [];
-  const localReviewPosted = () =>
-    localReviews.length > 0 && elapsed() >= localReviews[0]! + localReviewTakes;
   const pr = (): Pr => ({
     number: 7,
     url: "https://github.com/smirea/procrastimate/pull/7",
@@ -44,16 +35,6 @@ function fakeGitHub({
         ? { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }
         : { __typename: "CheckRun", name: "ci", status: "IN_PROGRESS" },
     ],
-    comments: [
-      ...(elapsed() >= codexDoneAt ? [{ body: codexSummary }] : []),
-      ...(localReviewPosted()
-        ? [
-            {
-              body: `Local review <!-- ${LOCAL_REVIEW_MARKER} {"sha":"${HEAD}","findings":0,"unthreaded":0} -->`,
-            },
-          ]
-        : []),
-    ],
   });
   const answer = (cmd: string): string => {
     if (cmd === "git rev-parse HEAD") return HEAD;
@@ -61,7 +42,28 @@ function fakeGitHub({
     if (cmd.startsWith("gh pr view")) return JSON.stringify(pr());
     if (cmd.startsWith("gh api graphql"))
       return JSON.stringify({
-        data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } },
+        data: {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: unresolvedThreads.map((thread, index) => ({
+                  isResolved: false,
+                  path: thread.path,
+                  line: thread.line,
+                  comments: {
+                    nodes: [
+                      {
+                        author: { login: thread.login },
+                        body: thread.body,
+                        url: `https://github.com/smirea/procrastimate/pull/7#discussion_r${index + 1}`,
+                      },
+                    ],
+                  },
+                })),
+              },
+            },
+          },
+        },
       });
     if (cmd.startsWith("gh pr merge")) {
       state = "MERGED";
@@ -87,14 +89,8 @@ function fakeGitHub({
       return answer(line);
     },
     log: () => {},
-    localReview: {
-      status: () => (localReviews.length ? { kind: "running" } : { kind: "idle" }),
-      start: () => localReviews.push(elapsed()),
-      unthreadedSeen: () => false,
-      markUnthreadedSeen: () => {},
-    },
   };
-  return { io, calls, elapsed, localReviews };
+  return { io, calls, elapsed };
 }
 
 const BUDGET_MS = 500_000;
@@ -114,69 +110,18 @@ test("pr-ship exits 3 before its budget runs out however slow a phase is", async
   }
 });
 
-test("a green PR with a completed Codex review is merged and exits 0", async () => {
+test("a green mergeable PR with no unresolved review threads is merged and exits 0", async () => {
   const github = fakeGitHub({ checksDoneAt: 60_000 });
   expect((await ship(github.io, { merge: true, budgetMs: BUDGET_MS })).code).toBe(0);
   expect(merged(github.calls)).toBe(true);
 });
 
-test("a pending Codex review is never merged past and exits 3", async () => {
-  const github = fakeGitHub({ codexDoneAt: Infinity });
-  expect((await ship(github.io, { merge: true, budgetMs: BUDGET_MS })).code).toBe(3);
-  expect(merged(github.calls)).toBe(false);
-});
-
-const FAILED_REVIEW =
-  'You have reached your Codex usage limits for code reviews. <!-- codex-review-state:v1 {"code_review":{"status":"failed"}} -->';
-
-test("a review bot that cannot review is replaced by one local review, and the PR merges only once it posted", async () => {
-  for (const summary of [
-    FAILED_REVIEW,
-    "Codex: You have reached your usage limits for code reviews.",
-  ]) {
-    const github = fakeGitHub({ codexSummary: summary });
-    expect((await ship(github.io, { merge: true, budgetMs: 200_000 })).code).toBe(3);
-    expect(merged(github.calls)).toBe(false);
-    expect((await ship(github.io, { merge: true, budgetMs: BUDGET_MS })).code).toBe(0);
-    expect(merged(github.calls)).toBe(true);
-    expect(github.localReviews).toHaveLength(1);
-  }
-});
-
-test("a failure that is not about a review, or a bot hint quoting the retry command, never stands in for a retry", async () => {
-  const deploy = fakeGitHub({ codexDoneAt: Infinity });
-  const view = deploy.io.run;
-  deploy.io.run = (cmd, options) => {
-    const out = view(cmd, options);
-    if (!cmd.join(" ").startsWith("gh pr view")) return out;
-    const pr = JSON.parse(out) as Pr;
-    return JSON.stringify({
-      ...pr,
-      comments: [{ body: "Deploy preview skipped: Cloudflare API rate limit." }],
-    });
-  };
-  expect((await ship(deploy.io, { merge: true, budgetMs: BUDGET_MS })).code).toBe(3);
-  expect(deploy.localReviews).toHaveLength(0);
-
-  const hint = fakeGitHub({
-    codexSummary: "Review rate limit exceeded. Comment `@coderabbitai review` to retry.",
+test("a PR with unresolved review threads exits 1 without merging", async () => {
+  const github = fakeGitHub({
+    unresolvedThreads: [{ path: "src/app.ts", line: 12, login: "reviewer", body: "Null crash" }],
   });
-  await ship(hint.io, { merge: true, budgetMs: BUDGET_MS });
-  expect(hint.localReviews).toHaveLength(1);
-});
-
-test("a `@codex review` retry asked after the failure waits for Codex instead of reviewing locally", async () => {
-  const retried = fakeGitHub({ codexSummary: FAILED_REVIEW });
-  const view = retried.io.run;
-  retried.io.run = (cmd, options) => {
-    const out = view(cmd, options);
-    if (!cmd.join(" ").startsWith("gh pr view")) return out;
-    const pr = JSON.parse(out) as Pr;
-    return JSON.stringify({ ...pr, comments: [...pr.comments, { body: "@codex review" }] });
-  };
-  expect((await ship(retried.io, { merge: true, budgetMs: BUDGET_MS })).code).toBe(3);
-  expect(merged(retried.calls)).toBe(false);
-  expect(retried.localReviews).toHaveLength(0);
+  expect((await ship(github.io, { merge: true, budgetMs: BUDGET_MS })).code).toBe(1);
+  expect(merged(github.calls)).toBe(false);
 });
 
 test("a PR that conflicts with its base exits 2 without merging", async () => {

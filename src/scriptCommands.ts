@@ -42,7 +42,8 @@ export const SCRIPT_COMMANDS = [
   {
     name: "pr-ship",
     source: "src/pr-ship.ts",
-    description: "Drive the current branch's open PR through CI and Codex review to merge.",
+    description:
+      "Drive the current branch's open PR through CI and unresolved review threads to merge.",
   },
   {
     name: "procrastimate",
