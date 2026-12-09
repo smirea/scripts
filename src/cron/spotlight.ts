@@ -70,7 +70,9 @@ function hiddenFolders() {
  */
 export function spotlightExclusions(dryRun: boolean) {
   const wanted = [...NOT_SEARCHED.filter((entry) => existsSync(entry)), ...hiddenFolders()];
-  if (spawnSync("sudo", ["-v"], { stdio: "inherit" }).status !== 0)
+  // `sudo -v` asks for a password even under NOPASSWD (sudoers' verifypw default), so try passwordless first.
+  const passwordless = spawnSync("sudo", ["-n", "true"], { stdio: "ignore" }).status === 0;
+  if (!passwordless && spawnSync("sudo", ["-v"], { stdio: "inherit" }).status !== 0)
     throw new Error("sudo failed; rerun and enter your login password.");
   const read = sudo(["plutil", "-extract", "Exclusions", "json", "-o", "-", CONFIG]);
   if (/not permitted|permission/i.test(read.stderr))
