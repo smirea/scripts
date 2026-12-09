@@ -21,8 +21,8 @@ export default defineConfig({
     exclude: ["@tanstack/svelte-query"],
   },
   server: {
-    allowedHosts: env.UI_HOST ? [env.UI_HOST] : undefined,
-    port: env.UI_PORT,
+    allowedHosts: env.WEB_HOST ? [env.WEB_HOST] : undefined,
+    port: env.WEB_PORT,
     strictPort: true,
     proxy: {
       "/api": {

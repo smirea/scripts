@@ -27,6 +27,6 @@ deploy:
     - name: Install dependencies
       run: bun install --frozen-lockfile
     - name: Build the UI
-      run: bun run ui:build
+      run: bun run web:build
     - name: Deploy
       run: bunx wrangler deploy

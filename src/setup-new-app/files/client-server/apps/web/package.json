@@ -1,5 +1,5 @@
 {
-  "name": "@repo/ui",
+  "name": "@repo/web",
   "private": true,
   "type": "module",
   "imports": {

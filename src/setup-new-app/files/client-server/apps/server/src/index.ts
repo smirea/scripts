@@ -1,7 +1,7 @@
 import { handleApi } from "./api";
 import { config } from "./config";
 
-const uiBuildPath = new URL("../../ui/build/", import.meta.url);
+const webBuildPath = new URL("../../web/build/", import.meta.url);
 
 const server = Bun.serve({
   development: config.environment === "development",
@@ -18,13 +18,13 @@ const server = Bun.serve({
 
 async function staticFile(pathname: string) {
   const path = pathname === "/" ? "/index.html" : pathname;
-  const file = Bun.file(new URL(`.${path}`, uiBuildPath));
+  const file = Bun.file(new URL(`.${path}`, webBuildPath));
 
   if (await file.exists()) {
     return new Response(file);
   }
 
-  const index = Bun.file(new URL("./index.html", uiBuildPath));
+  const index = Bun.file(new URL("./index.html", webBuildPath));
   if (await index.exists()) {
     return new Response(index);
   }

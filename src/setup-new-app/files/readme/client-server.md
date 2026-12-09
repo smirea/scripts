@@ -1,6 +1,6 @@
 SvelteKit UI, Bun API, and shared TypeScript contracts in a Bun workspace.
 
-- `apps/ui/`: SvelteKit 5 SPA with TanStack Query and Tailwind CSS v4
+- `apps/web/`: SvelteKit 5 SPA with TanStack Query and Tailwind CSS v4
 - `apps/server/`: Bun API that also serves the built UI
 - `packages/shared/`: types and helpers used by both
 

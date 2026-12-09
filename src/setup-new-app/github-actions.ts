@@ -126,7 +126,7 @@ export function planGithubActions(options: {
     if (!apps.ok) throw new Error("app-store-connect apps failed. Run it to see why, then retry.");
     plan.testflight = {
       bundleId,
-      swiftDirectory: options.type === "monorepo-swift" ? "app-ios" : ".",
+      swiftDirectory: options.type === "monorepo-swift" ? "apps/ios" : ".",
       appExists: apps.stdout.split(/\s+/).includes(bundleId),
     };
   }
@@ -298,7 +298,7 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
       scripts: {
         ...data.scripts,
         deploy:
-          "bun run ui:build && env-manager run --env prod --only CLOUDFLARE_API_TOKEN,CLOUDFLARE_ACCOUNT_ID -- bunx wrangler deploy",
+          "bun run web:build && env-manager run --env prod --only CLOUDFLARE_API_TOKEN,CLOUDFLARE_ACCOUNT_ID -- bunx wrangler deploy",
         "secrets:github": "env-manager sync github prod",
       },
     }));

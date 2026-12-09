@@ -7,7 +7,15 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import { allocated, human } from "./disk";
 
 export const DAY_MS = 24 * 60 * 60_000;
-const CACHE_NAMES = ["DerivedData", "app-ios/DerivedData", ".build", "app-ios/.build"] as const;
+// Repos scaffolded before the iOS app moved to `apps/ios` keep it in `app-ios`.
+const CACHE_NAMES = [
+  "DerivedData",
+  "apps/ios/DerivedData",
+  "app-ios/DerivedData",
+  ".build",
+  "apps/ios/.build",
+  "app-ios/.build",
+] as const;
 
 export function gitEnvironment() {
   const env = { ...process.env };

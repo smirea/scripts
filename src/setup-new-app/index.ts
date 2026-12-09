@@ -147,7 +147,7 @@ function workflowEnv(network: { apiPort: number; clientPort: number; apiUrl?: st
 		env:
 		  API_URL: ${network.apiUrl ?? `http://127.0.0.1:${network.apiPort}`}
 		  API_PORT: ${network.apiPort}
-		  UI_PORT: ${network.clientPort}
+		  WEB_PORT: ${network.clientPort}
 		  APP_ENV: development
 
 	`;
@@ -188,7 +188,7 @@ function scaffoldGithub(
     workflow
       .replaceAll("__BRANCH__", JSON.stringify(branch))
       .replaceAll("__TYPE__", args.type)
-      .replaceAll("__SWIFT_DIRECTORY__", args.type === "monorepo-swift" ? "app-ios" : ".")
+      .replaceAll("__SWIFT_DIRECTORY__", args.type === "monorepo-swift" ? "apps/ios" : ".")
       .replaceAll("# __ENV__\n", hasClientServer ? workflowEnv(clientServerNetwork!) + "\n\n" : "")
       .replaceAll(
         "      # __SWIFT_ENV__",
@@ -593,7 +593,7 @@ function scaffoldApp(args: ScaffoldArgs) {
     const swiftJob = textBlock`
 			# Core's tests run on the Mac with no simulator. The first run in a new worktree also compiles the package.
 			- name: swift-test
-			  root: app-ios/
+			  root: apps/ios/
 			  glob: '*.swift'
 			  run: unset $(git rev-parse --local-env-vars); [ ! -d Tests ] || swift test
 		`;
@@ -652,8 +652,8 @@ function scaffoldApp(args: ScaffoldArgs) {
       disk.copyFile({ from: assetFilePath("client-server/AGENTS.md"), to: "AGENTS.md" });
       console.log(style.header("create server"));
       disk.copyDir({ from: assetFilePath("client-server/apps/server"), to: "apps/server" });
-      console.log(style.header("create ui"));
-      disk.copyDir({ from: assetFilePath("client-server/apps/ui"), to: "apps/ui" });
+      console.log(style.header("create web"));
+      disk.copyDir({ from: assetFilePath("client-server/apps/web"), to: "apps/web" });
       console.log(style.header("create shared"));
       disk.copyDir({ from: assetFilePath("client-server/packages/shared"), to: "packages/shared" });
       const additions = envAdditions(plan, true);
@@ -662,13 +662,13 @@ function scaffoldApp(args: ScaffoldArgs) {
         textBlock`
 					# env-manager: ${args.slug}
 					${plan?.secrets.length ? additions.header : "# env-manager local:true"}
-					# env-manager target: apps/ui format=ts path=.env.local generate=env.ts
+					# env-manager target: apps/web format=ts path=.env.local generate=env.ts
 					# env-manager target: apps/server format=ts path=.env.local generate=src/env.ts
-					${hasIos ? "# env-manager target: app-ios format=swift path=Config/LocalSecrets.xcconfig generate=Config/check-env.sh" : ""}
+					${hasIos ? "# env-manager target: apps/ios format=swift path=Config/LocalSecrets.xcconfig generate=Config/check-env.sh" : ""}
 
-					${hasIos ? "# env-manager targets: apps/ui,app-ios\nAPI_URL=http://127.0.0.1:" + network.apiPort + " # {url}\n\n# env-manager targets: apps/ui" : "# env-manager targets: apps/ui\nAPI_URL=http://127.0.0.1:" + network.apiPort + " # {url}"}
-					UI_PORT=${network.clientPort} # {int:min(1),max(65535)}
-					UI_HOST=${network.clientHost ?? ""} # {optional string}
+					${hasIos ? "# env-manager targets: apps/web,apps/ios\nAPI_URL=http://127.0.0.1:" + network.apiPort + " # {url}\n\n# env-manager targets: apps/web" : "# env-manager targets: apps/web\nAPI_URL=http://127.0.0.1:" + network.apiPort + " # {url}"}
+					WEB_PORT=${network.clientPort} # {int:min(1),max(65535)}
+					WEB_HOST=${network.clientHost ?? ""} # {optional string}
 
 					# env-manager targets: apps/server
 					API_PORT=${network.apiPort} # {int:min(1),max(65535)}
@@ -682,8 +682,8 @@ function scaffoldApp(args: ScaffoldArgs) {
         type: "module",
         workspaces: ["apps/*", "packages/*"],
         scripts: {
-          build: "bun --filter @repo/ui build && bun --filter @repo/server build",
-          dev: 'concurrently --raw -k -s first "bun --filter @repo/server dev" "bun --filter @repo/ui dev --host 127.0.0.1"',
+          build: "bun --filter @repo/web build && bun --filter @repo/server build",
+          dev: 'concurrently --raw -k -s first "bun --filter @repo/server dev" "bun --filter @repo/web dev --host 127.0.0.1"',
           "env:generate": "env-manager gen --local",
           lint: "oxlint --fix",
           "lint:ci": "oxlint",
@@ -692,14 +692,14 @@ function scaffoldApp(args: ScaffoldArgs) {
           "server:start": "bun --filter @repo/server start",
           "server:typecheck": "bun --filter @repo/server typecheck",
           start: "bun --filter @repo/server start",
-          ...(hasIos ? { "start:ios": "bun app-ios/scripts/run" } : {}),
+          ...(hasIos ? { "start:ios": "bun apps/ios/scripts/run" } : {}),
           test: "bun test --pass-with-no-tests",
           typecheck:
-            "bun --filter @repo/ui check && bun --filter @repo/server typecheck && bun check",
-          "ui:build": "bun --filter @repo/ui build",
-          "ui:check": "bun --filter @repo/ui check",
-          "ui:dev": "bun --filter @repo/ui dev --host 127.0.0.1",
-          "ui:preview": "bun --filter @repo/ui preview",
+            "bun --filter @repo/web check && bun --filter @repo/server typecheck && bun check",
+          "web:build": "bun --filter @repo/web build",
+          "web:check": "bun --filter @repo/web check",
+          "web:dev": "bun --filter @repo/web dev --host 127.0.0.1",
+          "web:preview": "bun --filter @repo/web preview",
         },
         devDependencies: {
           "@types/node": "^26.6.6",
@@ -708,19 +708,19 @@ function scaffoldApp(args: ScaffoldArgs) {
           lefthook: "^2.2.2",
           oxlint: "^1.95.0",
           // Bun's isolated installs hoist this version to every package without its own, and svelte-check refuses TypeScript 7.0
-          // as `typescript`. svelte-check-native type-checks with TypeScript 7 from @repo/ui's `@typescript/native`; `bun check` bundles its own.
+          // as `typescript`. svelte-check-native type-checks with TypeScript 7 from @repo/web's `@typescript/native`; `bun check` bundles its own.
           typescript: "^6.0.3",
         },
       }));
       if (hasIos) {
-        scaffoldSwift(args, plan, "app-ios");
+        scaffoldSwift(args, plan, "apps/ios");
         const content = fs.readFileSync(disk.getAbsolutePath("AGENTS.md"), "utf8");
         disk.writeFile(
           "AGENTS.md",
           content + "\n" + fs.readFileSync(assetFilePath("monorepo-swift/AGENTS.md"), "utf8"),
         );
       }
-      ignoreEnvReaders(["apps/ui/env.ts", "apps/server/src/env.ts"]);
+      ignoreEnvReaders(["apps/web/env.ts", "apps/server/src/env.ts"]);
       break;
     }
     case "swift":
