@@ -96,9 +96,9 @@ const IGNORED_BUILD = new Set([
   ".vite",
   ".wrangler",
 ]);
-const EXCLUDE_XATTR = "com.apple.metadata:com_apple_backup_excludeItem";
+export const EXCLUDE_XATTR = "com.apple.metadata:com_apple_backup_excludeItem";
 // The binary plist string "com.apple.backupd": the exact value `tmutil addexclusion` writes.
-const EXCLUDE_VALUE =
+export const EXCLUDE_VALUE =
   "62706c69737430305f1011636f6d2e6170706c652e6261636b75706408000000000000010100000000000000010000000000000000000000000000001c";
 
 /**

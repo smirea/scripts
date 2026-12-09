@@ -20,6 +20,7 @@ import { gc as simulatorGc } from "../utils/simulators";
 import { cleanRepoBuildCaches, isPathStale } from "../utils/worktreeCache";
 import { allocated, human, LOG_FILE, needsPerson, STATE_DIR, type Step } from "./steps";
 import { backupExclusions } from "./backupExclusions";
+import { backupT3Conversations } from "./t3Backup";
 import { cleanT3Userdata } from "./t3Userdata";
 
 const home = homedir();
@@ -56,6 +57,7 @@ export const CLEANUP_STEPS: Step[] = [
   { name: "playwright browsers", action: playwrightBrowsers },
   { name: "trash", action: emptyTrash },
   { name: "t3 userdata", action: (dryRun) => cleanT3Userdata({ dryRun }) },
+  { name: "t3 conversation backup", action: backupT3Conversations },
   { name: "package caches (weekly)", action: packageCaches },
   { name: "time machine exclusions", action: backupExclusions },
   {
