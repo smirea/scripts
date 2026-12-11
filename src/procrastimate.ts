@@ -619,17 +619,29 @@ ProcrastiMate's agent API as the AI account, with PROCRASTIMATE_TOKEN from env-m
                 describe:
                   "Only these sections (names or ids) of the one project given, judged by a subtask's root.",
               })
+              .option("exclude-section", {
+                type: "string",
+                array: true,
+                default: [] as string[],
+                describe:
+                  "Skip these sections (names or ids) of the one project given while keeping unsectioned tasks and other sections.",
+              })
               .option("dry-run", dryRun),
           async (argv) => {
             const api = new Api(argv.dryRun);
             const view = await api.view({ tasks: "none" });
             const projectIds = argv.projects.map((p) => projectId(view, p));
-            if (argv.section.length && projectIds.length !== 1)
-              throw new Error("--section needs exactly one project, the one the sections are in");
+            if (argv.section.length && argv.excludeSection.length)
+              throw new Error("--section and --exclude-section cannot be combined");
+            if ((argv.section.length || argv.excludeSection.length) && projectIds.length !== 1)
+              throw new Error(
+                "--section and --exclude-section need exactly one project, the one the sections are in",
+              );
             const body = {
               url: argv.url,
               projectIds,
               sectionIds: argv.section.map((s) => sectionId(view, projectIds[0]!, s)),
+              excludeSectionIds: argv.excludeSection.map((s) => sectionId(view, projectIds[0]!, s)),
             };
             if (!api.skip(describeRequest("POST", "/webhooks", body)))
               console.log(JSON.stringify(await api.json("POST", "/webhooks", body), null, 2));
