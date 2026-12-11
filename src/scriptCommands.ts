@@ -164,11 +164,6 @@ export const SCRIPT_COMMANDS = [
       "Sync ~/code git repos across peer Macs, register them in T3 Code, and fast-forward them.",
   },
   {
-    name: "localias-peer",
-    source: "src/localias-peer.ts",
-    description: "Expose a peer Mac's localias dev servers locally over an SSH tunnel.",
-  },
-  {
     name: "fork-sync",
     source: "src/fork-sync.ts",
     description:

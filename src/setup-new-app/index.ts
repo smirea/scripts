@@ -211,7 +211,7 @@ function writeReadme(
   const webUrl =
     network &&
     (network.clientHost
-      ? `http://${network.clientHost}`
+      ? `https://${network.clientHost}`
       : `http://localhost:${network.clientPort}`);
   disk.writeFile(
     "README.md",
@@ -263,10 +263,16 @@ function parsePort(port: string | undefined) {
   return parsedPort;
 }
 
-function getNextLocaliasPort(listOutput: string) {
-  const ports = Array.from(listOutput.matchAll(/->\s*(\d+)/g), (match) => Number(match[1]));
-  const maxPort = Math.max(5990, ...ports.filter(Number.isFinite));
-  return Math.floor(maxPort / 10) * 10 + 10;
+function getMpmAliases(): { name: string; port: number }[] {
+  const output = cmd("mpm alias list --json", { stdio: "pipe", encoding: "utf8" }).toString();
+  return JSON.parse(output) as { name: string; port: number }[];
+}
+
+function getNextMpmPort(): number {
+  const output = cmd("mpm alias next-port", { stdio: "pipe", encoding: "utf8" }).toString().trim();
+  const port = parsePort(output);
+  if (!port) throw new Error(`mpm alias next-port returned an invalid port: "${output}"`);
+  return port;
 }
 
 function getLocalhostPrefix(value: string) {
@@ -297,21 +303,23 @@ function getClientServerNetworkConfig(args: ScaffoldArgs) {
   }
 
   const clientHost = `${localhostPrefix}.localhost`;
-  const listOutput = cmd("localias list", { stdio: "pipe", encoding: "utf8" }).toString();
+  const existingAliases = getMpmAliases();
   let existingPort: number | undefined;
   if (args.overwriteExistingRepo) {
-    const mapping = listOutput.split("\n").map((line) => line.trim().split(/\s*->\s*/));
-    existingPort = parsePort(mapping.find(([host]) => host === clientHost)?.[1]);
+    existingPort = parsePort(
+      existingAliases.find((alias) => alias.name === localhostPrefix)?.port.toString(),
+    );
     if (existingPort && port && port !== existingPort)
-      throw new Error(`Existing localias mapping for ${clientHost} uses port ${existingPort}`);
+      throw new Error(`Existing mpm alias "${localhostPrefix}" uses port ${existingPort}`);
   }
-  const clientPort = existingPort ?? port ?? getNextLocaliasPort(listOutput);
+  const clientPort = existingPort ?? port ?? getNextMpmPort();
   const apiPort = clientPort + 1;
   return {
     apiPort,
+    aliasName: localhostPrefix,
     clientHost,
     clientPort,
-    needsLocaliasSetup: !existingPort,
+    needsAliasSetup: !existingPort,
   };
 }
 
@@ -545,7 +553,7 @@ function scaffoldApp(args: ScaffoldArgs) {
     console.log(`[dry-run] Type: ${args.type}, branch: ${branch}, CI: ${hasCi ? "yes" : "no"}`);
     if (clientServerNetwork) {
       const host = clientServerNetwork.clientHost
-        ? `http://${clientServerNetwork.clientHost} -> ${clientServerNetwork.clientPort}${clientServerNetwork.needsLocaliasSetup ? " (would run localias set)" : " (reuse existing localias)"}`
+        ? `https://${clientServerNetwork.clientHost} -> ${clientServerNetwork.clientPort}${clientServerNetwork.needsAliasSetup ? ` (would run mpm alias set ${clientServerNetwork.aliasName} ${clientServerNetwork.clientPort})` : " (reuse existing mpm alias)"}`
         : `http://localhost:${clientServerNetwork.clientPort}`;
       console.log(`[dry-run] Network: UI ${host}, API port ${clientServerNetwork.apiPort}`);
     }
@@ -790,14 +798,17 @@ function scaffoldApp(args: ScaffoldArgs) {
       throw new Error(`Invalid type: ${args.type}`);
   }
 
-  if (clientServerNetwork?.clientHost) {
-    const { clientHost, clientPort } = clientServerNetwork;
+  if (clientServerNetwork?.clientHost && clientServerNetwork.aliasName) {
+    const { aliasName, clientHost, clientPort } = clientServerNetwork;
     const agentsContent = fs.readFileSync(disk.getAbsolutePath("AGENTS.md"), "utf8");
     disk.writeFile(
       "AGENTS.md",
-      `${agentsContent}\n- Local web host: ${clientHost} -> ${clientPort}; browser API calls use the /api proxy.\n`,
+      `${agentsContent}\n- Local web host: https://${clientHost} -> ${clientPort} (managed by \`mpm\`; browser API calls use the /api proxy).\n`,
     );
-    if (clientServerNetwork.needsLocaliasSetup) cmd(`localias set ${clientHost} ${clientPort}`);
+    if (clientServerNetwork.needsAliasSetup)
+      cmd(
+        `mpm alias set ${shellQuote(aliasName)} ${clientPort} --project ${shellQuote(root)} --machine all`,
+      );
   }
   if (hasBunScaffold) {
     disk.writeFile(
@@ -926,7 +937,7 @@ if (import.meta.main) {
           .option("localhost", {
             type: "string",
             describe:
-              'localias host prefix for client-server apps, defaults to slug; generated host uses .localhost; use "none" to disable',
+              'mpm alias prefix for client-server apps, defaults to slug; generated host uses .localhost (and .<machine>.<domain>); use "none" to disable',
           })
           .option("port", {
             type: "string",
@@ -960,7 +971,7 @@ if (import.meta.main) {
             type: "boolean",
             default: false,
             describe:
-              "validate inputs and print planned writes without changing disk, localias, npm, App Store Connect, or GitHub",
+              "validate inputs and print planned writes without changing disk, mpm aliases, npm, App Store Connect, or GitHub",
           }),
       (argv) => {
         scaffoldApp({
