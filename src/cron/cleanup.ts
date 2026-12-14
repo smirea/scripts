@@ -14,7 +14,12 @@ import {
 import { homedir } from "node:os";
 import path from "node:path";
 
-import { DEFAULT_RECLAIM_WATERMARK_GB, pruneAbandoned, reclaimDisk } from "../utils/agentWorktree";
+import {
+  DEFAULT_RECLAIM_WATERMARK_GB,
+  gc,
+  reclaimDisk,
+  repositories,
+} from "../utils/agentWorktree";
 import { run } from "../utils/shell";
 import { gc as simulatorGc } from "../utils/simulators";
 import { cleanRepoBuildCaches, isPathStale } from "../utils/worktreeCache";
@@ -43,9 +48,10 @@ const BLOATED_CONTAINER = 4 * 1024 * 1024 * 1024;
 
 export const CLEANUP_STEPS: Step[] = [
   {
-    name: "t3 worktrees",
-    action: (dryRun) => [...pruneAbandoned({ dryRun }), ...simulatorGc({ dryRun })],
+    name: "t3 branches",
+    action: (dryRun) => gc(repositories(), { dryRun, localOnly: true }),
   },
+  { name: "unused simulators", action: (dryRun) => simulatorGc({ dryRun }) },
   { name: "repo build caches", action: (dryRun) => cleanRepoBuildCaches({ dryRun }) },
   { name: "repo containers", action: containers },
   {

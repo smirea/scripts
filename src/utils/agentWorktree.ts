@@ -2,7 +2,6 @@ import { Database } from "bun:sqlite";
 import {
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -11,13 +10,13 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, join } from "node:path";
 
 import { pruneStaleT3Artifacts } from "../cron/t3Userdata";
+import { parseRemote } from "./gitRemote";
 import { freeBytes, human } from "./disk";
 import { checkout, git, run, type Checkout } from "./shell";
 import {
-  devices,
   gc as simulatorGc,
   ownedBy,
   remove as removeSimulator,
@@ -29,8 +28,8 @@ import {
   cleanStaleRepoCaches,
   cleanWorktreeCache,
   DAY_MS,
+  gitEnvironment,
   openFiles,
-  runningT3Worktree,
 } from "./worktreeCache";
 
 const T3_WORKTREES = join(homedir(), ".t3/worktrees");
@@ -342,8 +341,6 @@ export type Entry = {
   path: string;
   head?: string;
   branch?: string;
-  locked: boolean;
-  prunable: boolean;
   main: boolean;
 };
 
@@ -358,8 +355,6 @@ export function worktreeEntries(main: string): Entry[] {
         path: line("worktree")!.slice("worktree ".length),
         head: line("HEAD")?.slice("HEAD ".length),
         branch: line("branch")?.slice("branch refs/heads/".length),
-        locked: Boolean(line("locked")),
-        prunable: Boolean(line("prunable")),
         main: index === 0,
       };
     });
@@ -378,13 +373,19 @@ type Prs = { merged: Pr[]; open: Set<string> };
  * The repo's PRs merged into its default branch, and its open PR branches; undefined when `gh` can't answer either
  * list. A PR merged into another branch (a stack) doesn't count: its commits may never reach the default branch.
  */
-function pullRequests(main: string): Prs | undefined {
+function pullRequests(main: string, base = defaultBranch(main)): Prs | undefined {
+  const origin = parseRemote(
+    run(["git", "-C", main, "remote", "get-url", "origin"], { allowFail: true }),
+  );
+  if (!origin?.key.startsWith("github.com/")) return undefined;
   const list = (state: string) =>
     run(
       [
         "gh",
         "pr",
         "list",
+        "--repo",
+        origin.key,
         "--state",
         state,
         "--limit",
@@ -397,30 +398,12 @@ function pullRequests(main: string): Prs | undefined {
   const merged = list("merged");
   const open = list("open");
   if (!merged || !open) return undefined;
-  const base = defaultBranch(main);
+  const openPrs = JSON.parse(open) as Pr[];
+  if (openPrs.length >= 1000) return undefined;
   return {
     merged: (JSON.parse(merged) as Pr[]).filter((pr) => pr.baseRefName === base),
-    open: new Set((JSON.parse(open) as Pr[]).map((pr) => pr.headRefName)),
+    open: new Set(openPrs.map((pr) => pr.headRefName)),
   };
-}
-
-/** Whether a T3 thread on `root` is still open: not deleted, not archived, and not settled (or unsettled since). */
-function openThread(root: string): boolean {
-  if (!existsSync(T3_DATABASE)) return false;
-  const db = new Database(T3_DATABASE, { readonly: true });
-  try {
-    return (
-      db
-        .query(`SELECT 1 FROM orchestration_v2_projection_threads
-      WHERE json_extract(payload_json, '$.worktreePath') = ? AND deleted_at IS NULL AND archived_at IS NULL
-        AND (json_extract(payload_json, '$.settledAt') IS NULL
-          OR json_extract(payload_json, '$.unsettledAt') > json_extract(payload_json, '$.settledAt'))
-      LIMIT 1`)
-        .get(root) !== null
-    );
-  } finally {
-    db.close();
-  }
 }
 
 /** The branch T3 recorded for the thread working in `root`, which an agent's later branch switch doesn't update. */
@@ -439,11 +422,20 @@ function t3Branch(root: string): string | undefined {
 }
 
 const succeeds = (cmd: string[]) =>
-  Bun.spawnSync(cmd, { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
+  Bun.spawnSync(cmd, { env: gitEnvironment(), stdout: "ignore", stderr: "ignore" }).exitCode === 0;
 const contains = (main: string, descendant: string, commit: string) =>
   commit === descendant ||
   (succeeds(["git", "-C", main, "cat-file", "-e", `${descendant}^{commit}`]) &&
-    succeeds(["git", "-C", main, "merge-base", "--is-ancestor", commit, descendant]));
+    succeeds([
+      "git",
+      "-C",
+      main,
+      "--no-replace-objects",
+      "merge-base",
+      "--is-ancestor",
+      commit,
+      descendant,
+    ]));
 
 /** The merged PR that already holds every commit of `head`, found by `head`'s own branch or T3's recorded one. */
 function mergedPrFor(
@@ -473,47 +465,6 @@ function belowEnvManagerCommits(main: string, head: string): string {
     : run(["git", "-C", main, "rev-parse", tip], { allowFail: true }).trim() || head;
 }
 
-const SHELLS = new Set(["zsh", "bash", "sh", "fish"]);
-
-/**
- * The working directories of every process except this one and its ancestors, so settle can remove its own worktree.
- * `skipIdleShells` leaves out shells running nothing, such as a settled thread's terminal tab.
- */
-function processCwds({ skipIdleShells = false } = {}): string[] {
-  const own = new Set<string>();
-  for (
-    let pid = String(process.pid);
-    pid && pid !== "0" && pid !== "1";
-    pid = run(["ps", "-o", "ppid=", "-p", pid], { allowFail: true }).trim()
-  )
-    own.add(pid);
-  const parents = new Set(
-    skipIdleShells
-      ? run(["ps", "-axo", "ppid="])
-          .split("\n")
-          .map((line) => line.trim())
-      : [],
-  );
-  const cwds: string[] = [];
-  let pid = "";
-  let command = "";
-  const listing = Bun.spawnSync(["lsof", "-a", "-d", "cwd", "-F", "pcn"], {
-    stderr: "ignore",
-  }).stdout.toString();
-  // Without the list every worktree could be in use, so gc stops instead of guessing.
-  if (!listing.trim())
-    throw new Error("lsof listed no process working directories; not removing anything.");
-  for (const line of listing.split("\n")) {
-    if (line.startsWith("p")) pid = line.slice(1);
-    else if (line.startsWith("c")) command = line.slice(1);
-    else if (line.startsWith("n") && !own.has(pid)) {
-      if (skipIdleShells && SHELLS.has(command) && !parents.has(pid)) continue;
-      cwds.push(line.slice(1));
-    }
-  }
-  return cwds;
-}
-
 /**
  * Every listener in the port block setup assigned, including ports a repo derives from it, such as e2e servers. Only an
  * assigned block counts, so a stray `*_PORT` value such as 5432 never makes it stop unrelated servers.
@@ -532,53 +483,7 @@ function listeningPids(root: string): string[] {
   ];
 }
 
-export type Verdict = { remove: true; pr?: Pr; why: string } | { remove: false; why: string };
-
-type Facts = {
-  exists: boolean;
-  agent: boolean;
-  dirty: boolean;
-  busy: boolean;
-  running: boolean;
-  open: boolean;
-  pr?: Pr;
-  prsKnown: boolean;
-  landed: boolean;
-  fresh: boolean;
-};
-
-const GONE = "its directory is gone";
-
-/**
- * Pure: whether gc may remove a linked worktree. Removing needs its commits safe, in a merged PR or already on the
- * default branch, and nothing in use. A delegate's branch usually lands through its parent's PR, so it has none.
- */
-export function classify(entry: Entry, facts: Facts): Verdict {
-  if (!facts.exists || entry.prunable) return { remove: true, why: GONE };
-  if (!facts.agent) return { remove: false, why: "not an agent worktree" };
-  if (entry.locked) return { remove: false, why: "locked" };
-  if (facts.dirty) return { remove: false, why: "uncommitted or untracked files" };
-  if (facts.busy) return { remove: false, why: "a process is running in it" };
-  if (facts.running) return { remove: false, why: "a T3 run is active in it" };
-  if (facts.open) return { remove: false, why: "a T3 thread on it is still open" };
-  if (facts.pr) return { remove: true, pr: facts.pr, why: `merged in ${facts.pr.url}` };
-  // A worktree T3 just made from the default branch looks landed before T3 records its thread.
-  if (facts.landed && !facts.fresh)
-    return { remove: true, why: "the default branch holds every commit" };
-  if (!facts.prsKnown) return { remove: false, why: "gh could not list PRs" };
-  return {
-    remove: false,
-    why: entry.branch
-      ? `no merged PR holds ${entry.branch}`
-      : "detached, with no merged PR holding its HEAD",
-  };
-}
-
-/**
- * Stops its servers, deletes its simulators, the worktree, and its branch locally and on origin. Without a merged PR,
- * the origin branch goes only when the default branch holds its tip, since it may carry commits pushed elsewhere.
- */
-function removeWorktree(main: string, entry: Entry, deleteBranch: boolean, { merged = true } = {}) {
+function removeWorktree(main: string, entry: Entry, deleteBranch: boolean) {
   for (const pid of listeningPids(entry.path)) run(["kill", pid], { allowFail: true });
   for (const device of ownedBy(entry.path)) removeSimulator(device);
   if (existsSync(entry.path))
@@ -591,17 +496,10 @@ function removeWorktree(main: string, entry: Entry, deleteBranch: boolean, { mer
     })
       .split("\t")[0]
       ?.trim();
-    if (remoteTip && (merged || landed(main, remoteTip))) {
+    if (remoteTip) {
       run(["git", "-C", main, "push", "origin", "--delete", entry.branch], { allowFail: true });
     }
   }
-}
-
-/** Whether origin's default branch already holds `head`, below the local env-manager commits. */
-function landed(main: string, head: string | undefined): boolean {
-  if (!head) return false;
-  const tip = belowEnvManagerCommits(main, head);
-  return contains(main, `refs/remotes/origin/${defaultBranch(main)}`, tip);
 }
 
 function defaultBranch(main: string): string {
@@ -639,154 +537,173 @@ export function repositories(): string[] {
   }
 }
 
-/** A failing `git status`, such as one blocked by another command's index.lock, counts as dirty. */
-function dirty(path: string): boolean {
-  const result = Bun.spawnSync(["git", "-C", path, "status", "--porcelain"], { stderr: "ignore" });
-  return result.exitCode !== 0 || result.stdout.toString().trim() !== "";
+type BranchThread = {
+  branch: string | null;
+  path: string | null;
+  settled: boolean;
+  active: boolean;
+};
+
+export function settledBranches(threads: BranchThread[]) {
+  const active = new Set(threads.filter((t) => t.active).map((t) => t.branch));
+  const busy = new Set(threads.filter((t) => t.active).map((t) => t.path));
+  const settled = new Set<string>();
+  for (const { branch, path, settled: done } of threads) {
+    if (branch && path && done && !busy.has(path) && !active.has(branch)) settled.add(branch);
+  }
+  return settled;
 }
 
-export function gc(mains: string[], { dryRun = false, includeOpenThreads = false } = {}): string[] {
-  const report: string[] = [];
-  const act = (message: string, action: () => void) => {
-    report.push(`${dryRun ? "would " : ""}${message}`);
-    if (!dryRun) action();
-  };
-  // T3 reopens a terminal tab in every thread's worktree when it restarts, settled threads included.
-  const cwds = processCwds({ skipIdleShells: true });
-  const registered = new Set<string>();
-  for (const main of mains) {
-    const entries = worktreeEntries(main);
-    for (const entry of entries) registered.add(entry.path);
-    const prs = pullRequests(main);
-    for (const entry of entries.filter((entry) => !entry.main)) {
-      const exists = existsSync(entry.path);
-      const verdict = classify(entry, {
-        exists,
-        agent: isAgentWorktree(entry.path),
-        dirty: exists && dirty(entry.path),
-        busy: cwds.some((path) => path === entry.path || path.startsWith(`${entry.path}/`)),
-        running: exists && runningT3Worktree(entry.path),
-        open: !includeOpenThreads && openThread(entry.path),
-        prsKnown: Boolean(prs),
-        pr: prs && mergedPrFor(main, prs, entry.head, [entry.branch, t3Branch(entry.path)]),
-        landed: exists && landed(main, entry.head),
-        fresh: exists && Date.now() - statSync(entry.path).birthtimeMs < FRESH_MS,
-      });
-      if (verdict.remove)
-        act(`remove ${entry.path} (${verdict.why})`, () =>
-          removeWorktree(main, entry, verdict.why !== GONE && !prs?.open.has(entry.branch ?? ""), {
-            merged: Boolean(verdict.pr),
-          }),
-        );
-      else report.push(`keep ${entry.path}: ${verdict.why}`);
-    }
-    if (!prs) continue;
-
-    // Branches with no worktree: gone once a merged PR holds every commit and no open PR uses the name.
-    const checkedOut = new Set(worktreeEntries(main).map((entry) => entry.branch));
-    const keep = new Set([defaultBranch(main), ...prs.open]);
-    const merged = (name: string, tip: string) =>
-      !keep.has(name) &&
-      !checkedOut.has(name) &&
-      mergedPrFor(main, prs, tip, [name])?.headRefName === name;
-    const local = git(main, "for-each-ref", "refs/heads", "--format=%(refname:short) %(objectname)")
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => line.split(" ") as [string, string]);
-    const stale = local.filter(([name, tip]) => merged(name, tip)).map(([name]) => name);
-    if (stale.length)
-      act(`delete ${stale.length} merged local branches in ${basename(main)}`, () => {
-        for (const name of stale)
-          run(["git", "-C", main, "branch", "-D", name], { allowFail: true });
-      });
-    const remote = run(["git", "-C", main, "ls-remote", "--heads", "origin"], { allowFail: true })
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => {
-        const [tip, ref] = line.split("\t") as [string, string];
-        return [ref.slice("refs/heads/".length), tip] as [string, string];
-      });
-    const staleRemote = remote.filter(([name, tip]) => merged(name, tip)).map(([name]) => name);
-    if (staleRemote.length)
-      act(`delete ${staleRemote.length} merged branches on ${basename(main)}'s origin`, () =>
-        run(["git", "-C", main, "push", "origin", "--delete", ...staleRemote], { allowFail: true }),
-      );
+function projectBranches(main: string) {
+  if (!existsSync(T3_DATABASE)) return new Set<string>();
+  const db = new Database(T3_DATABASE, { readonly: true });
+  try {
+    const rows = db
+      .query(`
+      SELECT json_extract(t.payload_json, '$.branch') AS branch,
+        json_extract(t.payload_json, '$.worktreePath') AS path,
+        json_extract(t.payload_json, '$.settledAt') AS settledAt,
+        json_extract(t.payload_json, '$.unsettledAt') AS unsettledAt,
+        t.deleted_at IS NULL AND t.archived_at IS NULL AS visible,
+        EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.thread_id = t.thread_id
+          AND r.status NOT IN ('completed','cancelled','failed','interrupted','rolled_back')) AS running
+      FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id = t.project_id
+      WHERE p.workspace_root = ? AND p.deleted_at IS NULL`)
+      .all(main) as {
+      branch: string | null;
+      path: string | null;
+      settledAt: string | null;
+      unsettledAt: string | null;
+      visible: number;
+      running: number;
+    }[];
+    return settledBranches(
+      rows.map(({ branch, path, settledAt, unsettledAt, visible, running }) => {
+        const settled = settledAt !== null && (!unsettledAt || settledAt >= unsettledAt);
+        return { branch, path, settled, active: Boolean(running || (visible && !settled)) };
+      }),
+    );
+  } finally {
+    db.close();
   }
-
-  // T3 leaves directories behind that no repository lists, such as one whose checkout failed halfway.
-  for (const project of existsSync(T3_WORKTREES) ? readdirSync(T3_WORKTREES) : []) {
-    for (const dir of readdirSync(join(T3_WORKTREES, project), { withFileTypes: true })) {
-      const path = join(T3_WORKTREES, project, dir.name);
-      if (!dir.isDirectory() || registered.has(path) || checkout(path)) continue;
-      const files = readdirSync(path).filter((name) => name !== ".DS_Store");
-      if (files.length) report.push(`keep ${path}: not a registered worktree, but not empty`);
-      else act(`remove empty ${path}`, () => rmSync(path, { recursive: true, force: true }));
-    }
-  }
-  return report;
 }
 
-const FRESH_MS = 60 * 60_000;
-
-/**
- * Removes every T3 worktree directory no open thread uses: a settled or archived thread's, or an orphan whose thread
- * was deleted or never recorded it. Unlike gc it needs no merged PR. Branches stay, so committed work survives;
- * uncommitted changes are deleted with the directory.
- */
-export function pruneAbandoned({
-  dryRun = false,
-  keep = [],
-}: { dryRun?: boolean; keep?: string[] } = {}): string[] {
-  if (!existsSync(T3_WORKTREES)) return [];
-  const preserved = new Set(
-    keep.map((entry) => {
-      try {
-        return realpathSync(entry);
-      } catch {
-        return resolve(entry);
-      }
-    }),
+// T3 also records branches a user checked out by hand. Require the marker its worktree creation writes.
+function localBranches(main: string) {
+  const marked = new Set(
+    run(
+      [
+        "git",
+        "-C",
+        main,
+        "config",
+        "--local",
+        "--name-only",
+        "--get-regexp",
+        "^branch\\..+\\.t3-merge-base$",
+      ],
+      { allowFail: true },
+    )
+      .split("\n")
+      .map((key) => key.slice("branch.".length, -".t3-merge-base".length)),
   );
+  const refs = git(
+    main,
+    "for-each-ref",
+    "--format=%(refname:lstrip=2) %(objectname)",
+    "refs/heads",
+  );
+  return new Map(
+    refs
+      .split("\n")
+      .map((line) => line.split(" ") as [string, string])
+      .filter(([name]) => marked.has(name)),
+  );
+}
+
+export function gc(mains: string[], { dryRun = false, localOnly = false } = {}): string[] {
   const report: string[] = [];
-  const cwds = processCwds({ skipIdleShells: true });
-  const sims = devices();
-  for (const project of readdirSync(T3_WORKTREES, { withFileTypes: true }).filter((entry) =>
-    entry.isDirectory(),
-  )) {
-    for (const dir of readdirSync(join(T3_WORKTREES, project.name), { withFileTypes: true })) {
-      if (!dir.isDirectory()) continue;
-      const path = join(T3_WORKTREES, project.name, dir.name);
-      let real = path;
-      try {
-        real = realpathSync(path);
-      } catch {}
-      const keep = preserved.has(real)
-        ? "preserved by caller"
-        : openThread(path)
-          ? "a T3 thread on it is still open"
-          : runningT3Worktree(path)
-            ? "a T3 run is active in it"
-            : cwds.some((cwd) => cwd === path || cwd.startsWith(`${path}/`))
-              ? "a process is running in it"
-              : // T3 records a thread's worktree only after creating it.
-                Date.now() - statSync(path).birthtimeMs < FRESH_MS
-                ? "created in the last hour"
-                : undefined;
-      if (keep) {
-        report.push(`keep ${path}: ${keep}`);
+  for (const main of mains) {
+    const local = localBranches(main);
+    if (localOnly && !local.size) continue;
+    const settled = projectBranches(main);
+    const checkedOut = new Set(worktreeEntries(main).map((entry) => entry.branch));
+    if (![...settled].some((name) => !checkedOut.has(name) && (!localOnly || local.has(name))))
+      continue;
+    const refs = run(
+      ["git", "-C", main, "ls-remote", "--symref", "origin", "HEAD", "refs/heads/*"],
+      { allowFail: true },
+    );
+    const base = refs.match(/^ref: refs\/heads\/(.+)\tHEAD$/m)?.[1];
+    const remote = new Map(
+      [...refs.matchAll(/^([0-9a-f]+)\trefs\/heads\/(.+)$/gm)].map(([, tip, name]) => [
+        name!,
+        tip!,
+      ]),
+    );
+    const head = base && remote.get(base);
+    const prs = base && pullRequests(main, base);
+    if (!head || !prs) {
+      report.push(
+        `Skipped ${main}: check origin HEAD and gh auth status, then rerun agent-t3-worktree gc.`,
+      );
+      continue;
+    }
+    // A thread can resume while GitHub is answering.
+    const candidates = projectBranches(main);
+    const current = new Set(worktreeEntries(main).map((entry) => entry.branch));
+    const eligible = (name: string) =>
+      name !== base &&
+      !checkedOut.has(name) &&
+      settled.has(name) &&
+      candidates.has(name) &&
+      !current.has(name) &&
+      !prs.open.has(name);
+    const merged = (name: string, tip: string) =>
+      prs.merged.some((pr) => pr.headRefName === name && contains(main, pr.headRefOid, tip));
+    const landed = succeeds(["git", "-C", main, "cat-file", "-e", head + "^{commit}"])
+      ? new Set(
+          git(
+            main,
+            "--no-replace-objects",
+            "for-each-ref",
+            "--merged=" + head,
+            "--format=%(objectname)",
+            "refs/heads",
+          ).split("\n"),
+        )
+      : new Set<string>();
+    for (const [name, tip] of local) {
+      if (!eligible(name)) continue;
+      if (!landed.has(tip) && !merged(name, tip)) {
+        report.push(`keep ${basename(main)}/${name}: no verified merge into origin/${base}`);
         continue;
       }
-      const current = checkout(path);
-      const linked = current?.root === path && current.linked ? current : undefined;
-      const why = linked
-        ? `no open T3 thread${dirty(path) ? ", discarding its uncommitted changes" : ""}`
-        : "not a git worktree";
-      report.push(`${dryRun ? "would remove" : "removed"} ${path} (${why})`);
-      if (dryRun) continue;
-      for (const pid of listeningPids(path)) run(["kill", pid], { allowFail: true });
-      for (const device of ownedBy(path, sims)) removeSimulator(device);
-      rmSync(path, { recursive: true, force: true });
-      if (linked) run(["git", "-C", linked.main, "worktree", "prune"], { allowFail: true });
+      if (!dryRun) {
+        if (
+          run(["git", "-C", main, "rev-parse", "--verify", `refs/heads/${name}`], {
+            allowFail: true,
+          }) !== tip
+        )
+          continue;
+        git(main, "branch", "-D", "--", name);
+      }
+      report.push(
+        `${dryRun ? "would delete" : "deleted"} local ${basename(main)}/${name} ${tip} (${landed.has(tip) ? `on origin/${base}` : "merged PR"})`,
+      );
+    }
+    if (localOnly) continue;
+    for (const [name, tip] of remote) {
+      if (
+        !eligible(name) ||
+        !prs.merged.some((pr) => pr.headRefName === name && pr.headRefOid === tip)
+      )
+        continue;
+      const ref = `refs/heads/${name}`;
+      if (!dryRun) git(main, "push", `--force-with-lease=${ref}:${tip}`, "origin", `:${ref}`);
+      report.push(
+        `${dryRun ? "would delete" : "deleted"} ${basename(main)}/origin/${name} ${tip} (merged PR)`,
+      );
     }
   }
   return report;
@@ -886,7 +803,6 @@ export function reclaimDisk(options: ReclaimDiskOptions = {}): string[] {
           run: () => cleanIdleWorktreeCaches({ dryRun, minAgeMs: 0, keep, openPaths }),
         },
         { name: "unused simulators", run: () => simulatorGc({ dryRun }) },
-        { name: "abandoned T3 worktrees", run: () => pruneAbandoned({ dryRun, keep }) },
         {
           name: "stale repo build caches (>24h)",
           run: () => cleanStaleRepoCaches({ dryRun, minAgeMs: DAY_MS, keep, openPaths }),

@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { createScript } from "./utils/createScript";
+import { parseRemote, type RepoKey } from "./utils/gitRemote";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -22,7 +23,7 @@ const MACHINE =
     Bun.spawnSync(["scutil", "--get", "ComputerName"]).stdout.toString().trim()) ||
   hostname();
 
-export type RepoKey = string & { readonly __brand: "RepoKey" };
+export { parseRemote, type RepoKey } from "./utils/gitRemote";
 export interface Repo {
   name: string;
   path: string;
@@ -62,20 +63,6 @@ export function missingUpstreams(source: Repo[], target: Repo[]): Repo[] {
     const upstreamUrl = upstreamByKey.get(repo.key);
     return upstreamUrl && !repo.upstreamUrl ? [{ ...repo, upstreamUrl }] : [];
   });
-}
-
-/** Normalizes a remote so ssh/https spellings and `github.com-<alias>` ssh hosts of one repo compare equal. */
-export function parseRemote(url: string): { key: RepoKey; cloneUrl: string } | undefined {
-  const match = url
-    .trim()
-    .match(/^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/](.+?)(?:\.git)?\/?$/i);
-  if (!match) return undefined;
-  const host = match[1]!.toLowerCase().replace(/^github\.com-.+$/, "github.com");
-  const repoPath = match[2]!;
-  return {
-    key: `${host}/${repoPath.toLowerCase()}` as RepoKey,
-    cloneUrl: host === "github.com" ? `git@github.com:${repoPath}.git` : url.trim(),
-  };
 }
 
 if (import.meta.main) {

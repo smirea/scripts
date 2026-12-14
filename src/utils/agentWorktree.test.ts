@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { check, classify, reclaimDisk, setup, type Entry } from "./agentWorktree";
+import { check, reclaimDisk, settledBranches, setup } from "./agentWorktree";
 import { git } from "./shell";
 
 const temporary: string[] = [];
@@ -91,84 +91,20 @@ test("setup in the main checkout changes nothing", async () => {
   expect(existsSync(join(main, ".env.override"))).toBe(false);
 });
 
-const entry: Entry = {
-  path: "/w",
-  head: "abc",
-  branch: "feature",
-  locked: false,
-  prunable: false,
-  main: false,
-};
-const facts = {
-  exists: true,
-  agent: true,
-  dirty: false,
-  busy: false,
-  running: false,
-  open: false,
-  prsKnown: true,
-  landed: false,
-  fresh: false,
-};
-const pr = {
-  number: 7,
-  headRefName: "feature",
-  headRefOid: "abc",
-  baseRefName: "master",
-  url: "https://github.com/o/r/pull/7",
-};
-
-test("gc removes a worktree only when a merged PR or the default branch holds its commits and nothing uses it", () => {
-  expect(classify(entry, { ...facts, pr })).toEqual({
-    remove: true,
-    pr,
-    why: "merged in https://github.com/o/r/pull/7",
-  });
-  expect(classify(entry, facts)).toEqual({ remove: false, why: "no merged PR holds feature" });
-  expect(classify(entry, { ...facts, landed: true })).toEqual({
-    remove: true,
-    why: "the default branch holds every commit",
-  });
-  expect(classify(entry, { ...facts, landed: true, fresh: true })).toEqual({
-    remove: false,
-    why: "no merged PR holds feature",
-  });
-  expect(classify(entry, { ...facts, landed: true, open: true })).toEqual({
-    remove: false,
-    why: "a T3 thread on it is still open",
-  });
-  expect(classify(entry, { ...facts, pr, dirty: true })).toEqual({
-    remove: false,
-    why: "uncommitted or untracked files",
-  });
-  expect(classify(entry, { ...facts, pr, busy: true })).toEqual({
-    remove: false,
-    why: "a process is running in it",
-  });
-  expect(classify(entry, { ...facts, pr, running: true })).toEqual({
-    remove: false,
-    why: "a T3 run is active in it",
-  });
-  expect(classify(entry, { ...facts, pr, open: true })).toEqual({
-    remove: false,
-    why: "a T3 thread on it is still open",
-  });
-  expect(classify(entry, { ...facts, pr, agent: false })).toEqual({
-    remove: false,
-    why: "not an agent worktree",
-  });
-  expect(classify(entry, { ...facts, prsKnown: false })).toEqual({
-    remove: false,
-    why: "gh could not list PRs",
-  });
-  expect(classify({ ...entry, locked: true }, { ...facts, pr })).toEqual({
-    remove: false,
-    why: "locked",
-  });
-  expect(classify({ ...entry, prunable: true }, { ...facts, exists: false })).toEqual({
-    remove: true,
-    why: "its directory is gone",
-  });
+test("only settled worktree branches unused by other threads qualify for cleanup", () => {
+  const thread = { branch: "done", path: "/done", settled: true, active: false };
+  expect(
+    settledBranches([
+      thread,
+      { ...thread, branch: "main-checkout", path: null },
+      { ...thread, branch: "never-settled", path: "/deleted", settled: false },
+      { ...thread, branch: "running", path: "/running", active: true },
+      { ...thread, branch: "shared", path: "/shared" },
+      { ...thread, branch: null, path: "/shared", active: true },
+      { ...thread, branch: "reused", path: "/old" },
+      { ...thread, branch: "reused", path: "/new", active: true },
+    ]),
+  ).toEqual(new Set(["done"]));
 });
 
 test("reclaimDisk skips all stages at or above the watermark and stops once free space recovers", () => {

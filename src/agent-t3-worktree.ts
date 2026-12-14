@@ -69,25 +69,24 @@ await createScript("agent-t3-worktree")
   )
   .command(
     "gc",
-    "Remove worktrees and branches whose PR merged, with their servers and simulators; then simulator gc",
+    "Prune integrated branches of settled T3 worktrees and unused simulators. T3 removes the worktrees",
     (y) =>
       y
         .option("repo", {
           type: "string",
           describe: "only this repository (default: every T3 Code project)",
         })
-        .option("include-open-threads", {
+        .option("local-only", {
           type: "boolean",
           default: false,
-          describe: "also remove merged worktrees whose T3 thread was never settled",
+          describe: "only prune local branches, leaving origin and simulators alone",
         })
         .option("dry-run", { type: "boolean", default: false }),
     (argv) => {
       const mains = argv.repo ? [checkout(argv.repo)?.main ?? argv.repo] : repositories();
       for (const line of [
-        ...gc(mains, { dryRun: argv.dryRun, includeOpenThreads: argv.includeOpenThreads }),
-        ...simulatorGc({ dryRun: argv.dryRun }),
-        simulatorStatus(),
+        ...gc(mains, { dryRun: argv.dryRun, localOnly: argv.localOnly }),
+        ...(argv.localOnly ? [] : [...simulatorGc({ dryRun: argv.dryRun }), simulatorStatus()]),
       ])
         console.log(line);
     },
