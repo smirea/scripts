@@ -128,7 +128,7 @@ export class WhoopAppApi {
 
   /** Cycles (sleep onset to sleep onset) overlapping [start, end), newest first, with their workouts. */
   async cycles(start: number, end: number): Promise<WhoopCycleDetails[]> {
-    const byId = new Map<number, { details: WhoopCycleDetails; start: number }>();
+    const weeks: WhoopCycleDetails[][] = [];
     for (const week of utcWeekChunks("whoop/app/cycles", start, end, SETTLE_DAYS)) {
       const response = await cachedJson(week, () =>
         this.get<{ records?: WhoopCycleDetails[] } | null>("/core-details-bff/v0/cycles/details", {
@@ -138,15 +138,42 @@ export class WhoopAppApi {
           limit: 50,
         }),
       );
-      // A cycle across a week boundary is in both weeks; the later week's chunk settles after the cycle ends, so its copy wins.
-      for (const details of response?.records ?? []) {
-        const during = parseWhoopRange(details.cycle.during);
-        if (during.start < end && (during.end ?? Number.POSITIVE_INFINITY) > start)
-          byId.set(details.cycle.id, { details, start: during.start });
-      }
+      weeks.push(response?.records ?? []);
     }
-    return [...byId.values()].toSorted((a, b) => b.start - a.start).map((cycle) => cycle.details);
+    return mergeCycleWeeks(weeks, start, end);
   }
+}
+
+/**
+ * The cycles in consecutive week pulls (oldest week first) that overlap [start, end), newest first. WHOOP lists only
+ * the workouts inside the requested week, so a cycle across a week boundary has some in each week's copy.
+ */
+export function mergeCycleWeeks(
+  weeks: WhoopCycleDetails[][],
+  start: number,
+  end: number,
+): WhoopCycleDetails[] {
+  const byId = new Map<number, { details: WhoopCycleDetails; start: number }>();
+  for (const details of weeks.flat()) {
+    const during = parseWhoopRange(details.cycle.during);
+    if (during.start >= end || (during.end ?? Number.POSITIVE_INFINITY) <= start) continue;
+    const earlier = byId.get(details.cycle.id)?.details;
+    byId.set(details.cycle.id, {
+      start: during.start,
+      details: earlier
+        ? {
+            ...details,
+            workouts: uniqueBy([...earlier.workouts, ...details.workouts], "activity_id"),
+            v2_activities: uniqueBy([...earlier.v2_activities, ...details.v2_activities], "id"),
+          }
+        : details,
+    });
+  }
+  return [...byId.values()].toSorted((a, b) => b.start - a.start).map((cycle) => cycle.details);
+}
+
+function uniqueBy<T, K extends keyof T>(items: T[], key: K): T[] {
+  return [...new Map(items.map((item) => [item[key], item])).values()];
 }
 
 /** WHOOP ranges look like "['2026-11-16T06:31:34.560Z','2026-11-17T06:08:37.500Z')"; an open cycle has no end. */
