@@ -29,22 +29,19 @@ if (!existsSync(source)) {
   process.exit(1);
 }
 
-const result = spawnSync(
-  "bun",
-  [
-    "--no-env-file",
-    ...envFileArgs(),
-    "--preload",
-    path.join(repoRoot, "src/utils/defaults.ts"),
-    source,
-    ...args,
-  ],
-  {
-    cwd: process.cwd(),
-    env: process.env,
-    stdio: "inherit",
-  },
-);
+const bunArgs = [
+  "--no-env-file",
+  ...envFileArgs(),
+  "--preload",
+  path.join(repoRoot, "src/utils/defaults.ts"),
+  source,
+  ...args,
+];
+
+// Let the script own the terminal so Ctrl-C can finish cleanup before the wrapper exits.
+if (process.execve) process.execve(process.execPath, ["bun", ...bunArgs], process.env);
+
+const result = spawnSync("bun", bunArgs, { stdio: "inherit" });
 
 if (result.error) {
   throw result.error;
