@@ -182,6 +182,12 @@ export const SCRIPT_COMMANDS = [
       "Scaffold a new app or repository under ~/code from shared Bun, Svelte 5, WXT, or Swift templates.",
   },
   {
+    name: "airvisual",
+    source: "src/airvisual.ts",
+    description:
+      "Read or watch indoor air quality from the IQAir AirVisual Pro over the local network.",
+  },
+  {
     name: "fancyleds",
     source: "src/fancyleds.ts",
     description:
