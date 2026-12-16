@@ -36,6 +36,7 @@ export interface RawOcrItem {
   bgLum: number;
   wideBgLum?: number;
   alphaRatio?: number;
+  avgAlpha?: number;
 }
 
 export interface RawOcrOutput {
@@ -47,6 +48,7 @@ export interface RawOcrOutput {
 export interface NavPlan {
   action: "ok" | "key" | "scroll";
   key?: DirectionKey;
+  count: number;
   reason: string;
 }
 
@@ -77,6 +79,21 @@ function parseBounds(raw: string | undefined): Bounds {
 
 function centerOf(bounds: Bounds): [number, number] {
   return [Math.round((bounds[0] + bounds[2]) / 2), Math.round((bounds[1] + bounds[3]) / 2)];
+}
+
+export function scaleNormalizedBounds(raw: number[], width = 1920, height = 1080): Bounds {
+  const nums = raw.map((n) => Math.max(0, Number(n) || 0));
+  const [a, b, c, d] = [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0, nums[3] ?? 0];
+  const alreadyPixels = a > 1000 || b > 1000 || c > 1000 || d > 1000;
+  if (alreadyPixels) {
+    return [Math.round(a), Math.round(b), Math.round(c), Math.round(d)];
+  }
+  return [
+    Math.round((a / 1000) * width),
+    Math.round((b / 1000) * height),
+    Math.round((c / 1000) * width),
+    Math.round((d / 1000) * height),
+  ];
 }
 
 function parseAttrs(attrString: string): Record<string, string> {
@@ -303,14 +320,22 @@ export function parseOcrScreen(
   raw: RawOcrOutput,
   meta: { target: TvTarget; app?: string; window?: string },
 ): ScreenState {
-  const valid = raw.items.filter((it) => {
+  const initialValid = raw.items.filter((it) => {
     const text = cleanText(it.text);
     if (!text) return false;
-    if (it.confidence < 0.25) return false;
+    if (text.length === 1 && !/[0-9<>]/.test(text)) return false;
+    if (it.confidence < 0.35) return false;
     const w = it.bounds[2] - it.bounds[0];
     const h = it.bounds[3] - it.bounds[1];
     return w >= 6 && h >= 8;
   });
+
+  // Drop translucent background bleed-through (e.g. HDMI movie posters behind Samsung OSD panes)
+  // whenever solid opaque OSD items are present on the same frame.
+  const hasOpaqueOsd = initialValid.some((it) => (it.avgAlpha ?? 1) >= 0.72);
+  const valid = hasOpaqueOsd
+    ? initialValid.filter((it) => (it.avgAlpha ?? 1) >= 0.5 && (it.alphaRatio ?? 1) >= 0.5)
+    : initialValid;
 
   const lums = valid.map((it) => it.bgLum);
   const medLum = median(lums);
@@ -454,14 +479,24 @@ export function matchScreenItem(items: ScreenItem[], query: string): ScreenItem 
   return best?.item;
 }
 
+function sameColumn(a: ScreenItem, b: ScreenItem): boolean {
+  const overlap = Math.min(a.bounds[2], b.bounds[2]) - Math.max(a.bounds[0], b.bounds[0]);
+  return overlap > 0 || Math.abs(a.center[0] - b.center[0]) <= 140;
+}
+
 export function planDirectionStep(screen: ScreenState, target: ScreenItem): NavPlan {
   if (target.focused) {
-    return { action: "ok", reason: `"${target.label}" is already focused` };
+    return { action: "ok", count: 1, reason: `"${target.label}" is already focused` };
   }
 
   const focused = screen.items.find((it) => it.focused);
   if (!focused) {
-    return { action: "key", key: "down", reason: "no focused item detected; nudge focus" };
+    return {
+      action: "key",
+      key: "down",
+      count: 1,
+      reason: "no focused item detected; nudge focus",
+    };
   }
 
   const [fx, fy] = focused.center;
@@ -474,10 +509,22 @@ export function planDirectionStep(screen: ScreenState, target: ScreenItem): NavP
   const rowTolerance = Math.max(28, Math.round(Math.min(focusedHeight, targetHeight) * 0.8));
 
   if (Math.abs(dy) <= rowTolerance) {
+    const minX = Math.min(fx, tx);
+    const maxX = Math.max(fx, tx);
+    const between = screen.items.filter(
+      (it) =>
+        it.ref !== focused.ref &&
+        it.ref !== target.ref &&
+        Math.abs(it.center[1] - fy) <= rowTolerance &&
+        it.center[0] > minX + 12 &&
+        it.center[0] < maxX - 12,
+    ).length;
+    const count = Math.min(10, between + 1);
     return {
       action: "key",
       key: dx > 0 ? "right" : "left",
-      reason: `same row as "${focused.label}", move ${dx > 0 ? "right" : "left"} toward "${target.label}"`,
+      count,
+      reason: `same row as "${focused.label}", move ${dx > 0 ? "right" : "left"} x${count} toward "${target.label}"`,
     };
   }
 
@@ -488,14 +535,34 @@ export function planDirectionStep(screen: ScreenState, target: ScreenItem): NavP
     return {
       action: "key",
       key: dx > 0 ? "right" : "left",
+      count: 1,
       reason: `"${target.label}" is in ${dx > 0 ? "right" : "left"} pane from "${focused.label}"`,
     };
+  }
+
+  // Same vertical column: count intermediate rows so we can jump in one batched burst instead of dumping each step.
+  const minY = Math.min(fy, ty);
+  const maxY = Math.max(fy, ty);
+  let count = 1;
+  if (sameColumn(focused, target)) {
+    const intermediateYs: number[] = [];
+    for (const it of screen.items) {
+      if (it.ref === focused.ref || it.ref === target.ref) continue;
+      if (!sameColumn(it, target)) continue;
+      const iy = it.center[1];
+      if (iy <= minY + 18 || iy >= maxY - 18) continue;
+      if (!intermediateYs.some((y) => Math.abs(y - iy) <= 22)) {
+        intermediateYs.push(iy);
+      }
+    }
+    count = Math.min(12, intermediateYs.length + 1);
   }
 
   return {
     action: "key",
     key: dy > 0 ? "down" : "up",
-    reason: `move ${dy > 0 ? "down" : "up"} from "${focused.label}" toward "${target.label}"`,
+    count,
+    reason: `move ${dy > 0 ? "down" : "up"} x${count} from "${focused.label}" toward "${target.label}"`,
   };
 }
 

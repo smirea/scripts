@@ -13,6 +13,7 @@ import {
   parseAndroidUiXml,
   parseOcrScreen,
   planDirectionStep,
+  scaleNormalizedBounds,
   type Bounds,
   type DirectionKey,
   type RawOcrOutput,
@@ -149,10 +150,31 @@ const SAMSUNG_APP_ALIASES: Record<string, string> = {
   menu: "org.tizen.menu",
   vetro: "vetrotvapp.app",
   tv: "org.tizen.tv-viewer",
+  sources: "com.samsung.tv.csfs",
+  "connected-devices": "com.samsung.tv.csfs",
+  "universal-remote": "org.tizen.mbr-app",
+  mbr: "org.tizen.mbr-app",
 };
+
+const SAMSUNG_VETRO_ROUTED_KEYS = new Set([
+  "XF86Home",
+  "XF86PowerOff",
+  "XF86AudioRaiseVolume",
+  "XF86AudioLowerVolume",
+  "XF86AudioMute",
+  "XF86DiscretHDMI1",
+  "XF86DiscretHDMI2",
+  "XF86DiscretHDMI3",
+  "XF86DiscretHDMI4",
+  "XF86DiscretSourceTV",
+]);
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function makeTempPngPath(prefix: string): string {
@@ -209,15 +231,15 @@ async function runGeminiScreenParser(
   }
 
   const prompt = [
-    "You are parsing a 1920x1080 TV UI screenshot so an automated remote-control script can navigate it with D-pad keys.",
+    "You are parsing a 16:9 TV UI screenshot so an automated remote-control script can navigate it with D-pad keys.",
     "Return strictly valid JSON with this exact shape:",
     '{"title": string|null, "focused": string|null, "scrollable": boolean, "items": [{"label": string, "subtitle": string|null, "focused": boolean, "checked": boolean|null, "bounds": [x1, y1, x2, y2]}]}',
     "Rules:",
     "- List every visible selectable/interactive menu item, button, tab, tile, or setting row in reading order.",
     "- Set focused=true on the SINGLE item that currently has the visual focus highlight (white pill, bright border, enlarged/highlighted card, or cursor). Set top-level focused to that item's label.",
     "- Put any current value or secondary description on the same row into subtitle (e.g. label='Picture Mode', subtitle='Filmmaker Mode').",
-    "- bounds must be approximate pixel coordinates in 1920x1080 space [x1, y1, x2, y2].",
-    "- Keep labels concise and exact as shown on screen.",
+    "- bounds MUST be normalized 0..1000 coordinates [x1, y1, x2, y2] where (0,0) is top-left and (1000,1000) is bottom-right.",
+    "- Keep labels concise and exact as shown on screen. Ignore blurred background video behind translucent menus.",
   ].join("\n");
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_VISION_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -258,10 +280,10 @@ async function runGeminiScreenParser(
   const items: ScreenItem[] = (parsed.items ?? [])
     .filter((it) => it && typeof it.label === "string" && it.label.trim().length > 0)
     .map((it, idx) => {
-      const b =
+      const b: Bounds =
         Array.isArray(it.bounds) && it.bounds.length === 4
-          ? (it.bounds.map((n) => Math.round(Number(n) || 0)) as Bounds)
-          : ([0, idx * 80, 400, idx * 80 + 60] as Bounds);
+          ? scaleNormalizedBounds(it.bounds, 1920, 1080)
+          : [0, idx * 80, 400, idx * 80 + 60];
       return {
         ref: `@e${idx + 1}`,
         label: it.label.trim(),
@@ -322,7 +344,7 @@ class GtvClient {
 
   private ensureConnected(): void {
     const devices = execFileSync("adb", ["devices"], { encoding: "utf8", timeout: 5_000 });
-    const connectedRe = new RegExp(`^${this.serial.replace(".", "\\.")}\\s+device\\b`, "m");
+    const connectedRe = new RegExp(`^${this.serial.replaceAll(".", "\\.")}\\s+device\\b`, "m");
     if (connectedRe.test(devices)) return;
 
     const connectOut = execFileSync("adb", ["connect", this.serial], {
@@ -394,6 +416,22 @@ class GtvClient {
   sendKey(raw: string): void {
     const keycode = this.resolveKey(raw);
     this.shell(`input keyevent ${keycode}`);
+  }
+
+  sendKeyBurst(raw: string, count: number): void {
+    const keycode = this.resolveKey(raw);
+    if (count <= 1) {
+      this.shell(`input keyevent ${keycode}`);
+      return;
+    }
+    // Android `input keyevent` accepts multiple keycodes in one invocation, avoiding per-key ADB overhead.
+    const args = Array.from({ length: count }, () => keycode).join(" ");
+    this.shell(`input keyevent ${args}`, Math.max(10_000, count * 600));
+  }
+
+  holdKey(raw: string): void {
+    const keycode = this.resolveKey(raw);
+    this.shell(`input keyevent --longpress ${keycode}`);
   }
 
   typeText(text: string, submit = false): void {
@@ -582,37 +620,52 @@ class SamsungTvClient {
   }
 
   async sendKey(raw: string): Promise<void> {
+    await this.sendKeyBurst(raw, 1);
+  }
+
+  async sendKeyBurst(raw: string, count: number, gapSec = 0.14): Promise<void> {
     const key = this.resolveKey(raw);
-    // Keep Vetro-routed launcher/input/volume/power keys on /control; use winfo -keygen for UI nav
-    // because Tizen 10 NUI apps (like org.tizen.menu) ignore /usr/bin/input_keyevent.
-    const vetroRouted = new Set([
-      "XF86Home",
-      "XF86PowerOff",
-      "XF86AudioRaiseVolume",
-      "XF86AudioLowerVolume",
-      "XF86AudioMute",
-      "XF86DiscretHDMI1",
-      "XF86DiscretHDMI2",
-      "XF86DiscretHDMI3",
-      "XF86DiscretHDMI4",
-      "XF86DiscretSourceTV",
-    ]);
-    if (vetroRouted.has(key)) {
-      const res = await this.request<{ ok: boolean; error?: string }>("POST", "/control", { key });
-      if (!res.ok) {
-        throw new Error(`Samsung key ${key} failed: ${res.error ?? "unknown error"}`);
+    if (SAMSUNG_VETRO_ROUTED_KEYS.has(key)) {
+      for (let i = 0; i < count; i++) {
+        const res = await this.request<{ ok: boolean; error?: string }>("POST", "/control", {
+          key,
+        });
+        if (!res.ok) {
+          throw new Error(`Samsung key ${key} failed: ${res.error ?? "unknown error"}`);
+        }
+        if (i + 1 < count) await sleep(Math.round(gapSec * 1000));
       }
       return;
     }
     if (!/^[A-Za-z0-9_]+$/.test(key)) {
       throw new Error(`Invalid Samsung key name "${key}"`);
     }
+    // Single virtual-keyboard init/deinit burst for fast multi-step navigation on Tizen 10 NUI apps.
+    const presses = Array.from(
+      { length: count },
+      () => `winfo -keygen --name=${key} >/dev/null 2>&1; sleep ${gapSec}`,
+    ).join("; ");
     const res = await this.exec(
-      `winfo -init_device --type=keyboard --name=TV_Ctrl >/dev/null 2>&1; sleep 0.05; winfo -keygen --name=${key} >/dev/null 2>&1; sleep 0.05; winfo -deinit_device >/dev/null 2>&1`,
-      8_000,
+      `winfo -init_device --type=keyboard --name=TV_Ctrl >/dev/null 2>&1; sleep 0.05; ${presses}; winfo -deinit_device >/dev/null 2>&1`,
+      Math.max(10_000, count * 600 + 3_000),
     );
     if (res.exit_code !== 0) {
-      throw new Error(`Samsung winfo -keygen ${key} failed: ${res.stderr || res.output}`);
+      throw new Error(`Samsung winfo -keygen ${key} x${count} failed: ${res.stderr || res.output}`);
+    }
+  }
+
+  async holdKey(raw: string, holdMs = 1200): Promise<void> {
+    const key = this.resolveKey(raw);
+    if (!/^[A-Za-z0-9_]+$/.test(key)) {
+      throw new Error(`Invalid Samsung key name "${key}"`);
+    }
+    const holdSec = Math.max(0.2, Math.min(5, holdMs / 1000)).toFixed(2);
+    const res = await this.exec(
+      `winfo -init_device --type=keyboard --name=TV_Ctrl >/dev/null 2>&1; sleep 0.05; winfo -keygen --name=${key} --state=down >/dev/null 2>&1; sleep ${holdSec}; winfo -keygen --name=${key} --state=up >/dev/null 2>&1; sleep 0.05; winfo -deinit_device >/dev/null 2>&1`,
+      holdMs + 6_000,
+    );
+    if (res.exit_code !== 0) {
+      throw new Error(`Samsung holdKey ${key} failed: ${res.stderr || res.output}`);
     }
   }
 
@@ -645,7 +698,7 @@ class SamsungTvClient {
       this.request<Record<string, unknown>>("GET", "/screen"),
       this.request<{ items?: Array<{ name: string; connected?: boolean; sourceType: number }> }>(
         "GET",
-        "/inputs",
+        "/inputs?refresh=1",
       ),
       this.request<{
         items?: Array<{ id: string; label: string; value: unknown; writable: boolean }>;
@@ -682,25 +735,27 @@ class SamsungTvClient {
       return { launched: lower.toUpperCase() };
     }
     const appId = SAMSUNG_APP_ALIASES[lower] ?? app;
-    await this.exec(`app_launcher -s ${appId}`);
-    if (appId === "org.tizen.menu") {
-      let retried = false;
-      const deadline = Date.now() + 5000;
-      while (Date.now() < deadline) {
-        const wins = await this.getWindows();
-        const menuWin = wins.find(
-          (w) => w.title.includes("org.tizen.menu") && w.visible && w.focused && w.width >= 500,
-        );
-        if (menuWin) {
-          await sleep(500);
-          break;
-        }
-        if (!retried && deadline - Date.now() < 3200) {
-          retried = true;
-          await this.exec(`app_launcher -s ${appId}`);
-        }
-        await sleep(250);
+    await this.exec(`app_launcher -s ${shellQuote(appId)}`);
+
+    // Wait past Samsung's Launchscreen Winsys splash and until the real UI window maps.
+    let retried = false;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const wins = await this.getWindows();
+      const focused = wins.find((w) => w.focused && w.visible && w.width >= 300);
+      if (
+        focused &&
+        focused.title !== "Launchscreen Winsys" &&
+        !focused.title.startsWith("tv-viewer")
+      ) {
+        await sleep(400);
+        break;
       }
+      if (appId === "org.tizen.menu" && !retried && deadline - Date.now() < 3200) {
+        retried = true;
+        await this.exec(`app_launcher -s ${shellQuote(appId)}`);
+      }
+      await sleep(250);
     }
     return { launched: appId };
   }
@@ -863,6 +918,30 @@ class SamsungTvClient {
       expected: item.value,
     });
   }
+
+  async vconfGet(key: string, layer: "system" | "user" = "system"): Promise<string> {
+    const res = await this.exec(`buxton2ctl get ${layer} ${shellQuote(key)} 2>&1`);
+    if (res.exit_code !== 0) {
+      throw new Error(`vconf get ${layer}/${key} failed: ${(res.output || res.stderr).trim()}`);
+    }
+    return res.output.trim();
+  }
+
+  async vconfSet(
+    key: string,
+    value: string,
+    type: "string" | "int32" | "bool" = "string",
+    layer: "system" | "user" = "system",
+  ): Promise<string> {
+    const cmdName = type === "int32" ? "set-int32" : type === "bool" ? "set-bool" : "set-string";
+    const res = await this.exec(
+      `buxton2ctl ${cmdName} ${layer} ${shellQuote(key)} ${shellQuote(value)} 2>&1 && buxton2ctl get ${layer} ${shellQuote(key)} 2>&1`,
+    );
+    if (res.exit_code !== 0) {
+      throw new Error(`vconf set ${layer}/${key} failed: ${(res.output || res.stderr).trim()}`);
+    }
+    return res.output.trim();
+  }
 }
 
 interface NavStepTrace {
@@ -891,6 +970,17 @@ async function runKeySequence(
       continue;
     }
 
+    const holdMatch = /^([^:]+):hold(?::(\d+))?$/i.exec(token);
+    if (holdMatch) {
+      const keyName = holdMatch[1];
+      const holdMs = holdMatch[2] ? Number(holdMatch[2]) : 1200;
+      if (gtv) gtv.holdKey(keyName);
+      else if (samsung) await samsung.holdKey(keyName, holdMs);
+      sent.push(token);
+      await sleep(Math.max(defaultDelayMs, 400));
+      continue;
+    }
+
     const repeatMatch = /^([^:]+):(\d+)$/.exec(token);
     const keyName = repeatMatch ? repeatMatch[1] : token;
     const count = repeatMatch ? Number(repeatMatch[2]) : 1;
@@ -898,16 +988,16 @@ async function runKeySequence(
       throw new Error(`Invalid repeat count in "${token}" (must be 1..50).`);
     }
 
-    for (let i = 0; i < count; i++) {
-      if (gtv) gtv.sendKey(keyName);
-      else if (samsung) await samsung.sendKey(keyName);
-      sent.push(keyName);
-      const pause =
-        keyName === "ok" || keyName === "enter" || keyName === "back" || keyName === "home"
-          ? Math.max(defaultDelayMs, 500)
-          : defaultDelayMs;
-      await sleep(pause);
-    }
+    if (gtv) gtv.sendKeyBurst(keyName, count);
+    else if (samsung)
+      await samsung.sendKeyBurst(keyName, count, Math.max(0.08, defaultDelayMs / 1000));
+
+    sent.push(count > 1 ? `${keyName}:${count}` : keyName);
+    const pause =
+      keyName === "ok" || keyName === "enter" || keyName === "back" || keyName === "home"
+        ? Math.max(defaultDelayMs, 500)
+        : defaultDelayMs;
+    await sleep(pause);
   }
   return sent;
 }
@@ -929,13 +1019,13 @@ async function navigateToTargets(opts: {
     return samsung!.inspect({ parser: opts.parser });
   };
 
-  const sendKey = async (key: string): Promise<void> => {
-    if (gtv) gtv.sendKey(key);
-    else await samsung!.sendKey(key);
+  const sendKeyBurst = async (key: string, count = 1): Promise<void> => {
+    if (gtv) gtv.sendKeyBurst(key, count);
+    else await samsung!.sendKeyBurst(key, count);
   };
 
   if (opts.from === "home") {
-    await sendKey("home");
+    await sendKeyBurst("home", 1);
     await sleep(opts.settleMs);
   } else if (opts.from === "settings") {
     if (gtv) gtv.openApp("settings", { fresh: true });
@@ -963,7 +1053,7 @@ async function navigateToTargets(opts: {
         const plan = planDirectionStep(screen, candidate);
         if (plan.action === "ok") {
           if (shouldSelect) {
-            await sendKey("ok");
+            await sendKeyBurst("ok", 1);
             keysSent.push("ok");
             await sleep(opts.settleMs);
             screen = await inspectScreen();
@@ -980,9 +1070,11 @@ async function navigateToTargets(opts: {
         }
 
         const dirKey = plan.key!;
+        // Use batched burst on first approach; drop to single steps if we had to recover from a stuck move.
+        const count = stuckCount === 0 ? plan.count : 1;
         const prevFp = screen.fingerprint;
-        await sendKey(dirKey);
-        keysSent.push(dirKey);
+        await sendKeyBurst(dirKey, count);
+        keysSent.push(count > 1 ? `${dirKey}:${count}` : dirKey);
         const moveDelayMs =
           opts.target === "samsung" ? Math.min(opts.settleMs, 600) : Math.min(opts.settleMs, 280);
         await sleep(moveDelayMs);
@@ -1000,7 +1092,7 @@ async function navigateToTargets(opts: {
                 : candidate.center[1] >= (screen.items.find((i) => i.focused)?.center[1] ?? 0)
                   ? "down"
                   : "up";
-            await sendKey(fallbackDir);
+            await sendKeyBurst(fallbackDir, 1);
             keysSent.push(fallbackDir);
             await sleep(moveDelayMs);
             screen = await inspectScreen();
@@ -1013,12 +1105,13 @@ async function navigateToTargets(opts: {
           stuckCount = 0;
         }
       } else {
-        // Target not currently visible: scroll through list to find it.
+        // Target not currently visible: scroll in small bursts to traverse long lists quickly.
         const prevFp = screen.fingerprint;
-        await sendKey(scrollDir);
-        keysSent.push(scrollDir);
+        const scrollBurst = screen.items.length >= 6 ? 3 : 1;
+        await sendKeyBurst(scrollDir, scrollBurst);
+        keysSent.push(scrollBurst > 1 ? `${scrollDir}:${scrollBurst}` : scrollDir);
         await sleep(
-          opts.target === "samsung" ? Math.min(opts.settleMs, 550) : Math.min(opts.settleMs, 260),
+          opts.target === "samsung" ? Math.min(opts.settleMs, 550) : Math.min(opts.settleMs, 280),
         );
         screen = await inspectScreen();
 
@@ -1134,7 +1227,7 @@ await createScript("tv-controller")
   )
   .command(
     ["navigate <steps..>", "nav <steps..>"],
-    'Multi-step menu navigation (e.g. `nav "Display & Sound" "Picture"`)',
+    'Multi-step menu navigation with batched D-pad jumps (e.g. `nav "Display & Sound" "Picture"`)',
     (y) =>
       y
         .positional("steps", {
@@ -1164,7 +1257,7 @@ await createScript("tv-controller")
         .option("max-steps", {
           type: "number",
           default: 30,
-          describe: "Max D-pad moves per menu hop",
+          describe: "Max inspection cycles per menu hop",
         })
         .option("settle-ms", {
           type: "number",
@@ -1247,24 +1340,29 @@ await createScript("tv-controller")
   )
   .command(
     ["keys <sequence..>", "key <sequence..>"],
-    "Send a sequence of remote keys (supports repeats like down:3 and wait:800)",
+    "Send remote keys (supports repeats like down:3, long-press ok:hold, and wait:800)",
     (y) =>
       y
         .positional("sequence", {
           type: "string",
           array: true,
           demandOption: true,
-          describe: "Keys, e.g. down:3 ok wait:700 back",
+          describe: "Keys, e.g. down:3 ok:hold wait:700 back",
         })
         .option("delay-ms", {
           type: "number",
-          default: 280,
+          default: 220,
           describe: "Default pause between keys in ms",
         })
         .option("inspect", {
           type: "boolean",
           default: false,
           describe: "Inspect and print the resulting screen after the sequence finishes",
+        })
+        .option("raw", {
+          type: "boolean",
+          default: false,
+          describe: "Include pixel bounding boxes when used with --inspect",
         })
         .option("parser", {
           alias: "p",
@@ -1275,7 +1373,7 @@ await createScript("tv-controller")
     async (argv) => {
       const sent = await runKeySequence(argv.target, argv.sequence, argv.delayMs);
       if (argv.inspect) {
-        await sleep(argv.target === "samsung" ? 700 : 400);
+        await sleep(argv.target === "samsung" ? 700 : 350);
         const screen =
           argv.target === "gtv"
             ? await new GtvClient().inspect({ parser: argv.parser })
@@ -1283,7 +1381,7 @@ await createScript("tv-controller")
         outputResult(
           { sent, screen },
           argv.json,
-          `Sent: ${sent.join(" ")}\n\n${formatScreenText(screen)}`,
+          `Sent: ${sent.join(" ")}\n\n${formatScreenText(screen, { raw: argv.raw })}`,
         );
         return;
       }
@@ -1324,12 +1422,23 @@ await createScript("tv-controller")
           type: "string",
           demandOption: true,
           describe:
-            "App alias (e.g. smarttube, projectivy, settings, display, artemis, wholphin) or package/appId",
+            "App alias (e.g. smarttube, projectivy, settings, display, artemis, wholphin, universal-remote) or package/appId",
         })
         .option("inspect", {
           type: "boolean",
           default: false,
-          describe: "Wait briefly and print the structured UI after launch",
+          describe: "Wait until rendered and print the structured UI after launch",
+        })
+        .option("raw", {
+          type: "boolean",
+          default: false,
+          describe: "Include pixel bounding boxes when used with --inspect",
+        })
+        .option("parser", {
+          alias: "p",
+          type: "string",
+          choices: ["auto", "a11y", "ocr", "gemini"] as const,
+          default: "auto" as const,
         }),
     async (argv) => {
       const res =
@@ -1337,15 +1446,15 @@ await createScript("tv-controller")
           ? new GtvClient().openApp(argv.app)
           : await new SamsungTvClient().openApp(argv.app);
       if (argv.inspect) {
-        await sleep(argv.target === "samsung" ? 700 : 900);
+        await sleep(argv.target === "samsung" ? 300 : 800);
         const screen =
           argv.target === "gtv"
-            ? await new GtvClient().inspect({ parser: "auto" })
-            : await new SamsungTvClient().inspect({ parser: "auto" });
+            ? await new GtvClient().inspect({ parser: argv.parser })
+            : await new SamsungTvClient().inspect({ parser: argv.parser });
         outputResult(
           { ...res, screen },
           argv.json,
-          `Opened ${res.launched}\n\n${formatScreenText(screen)}`,
+          `Opened ${res.launched}\n\n${formatScreenText(screen, { raw: argv.raw })}`,
         );
         return;
       }
@@ -1451,6 +1560,59 @@ await createScript("tv-controller")
         argv.json,
         `Set ${argv.namespace}/${argv.key} = ${argv.value}`,
       );
+    },
+  )
+  .command(
+    "vconf <action> <key> [value]",
+    "Read or write Samsung Tizen buxton2/vconf keys directly via Vetro root",
+    (y) =>
+      y
+        .positional("action", {
+          type: "string",
+          choices: ["get", "set"] as const,
+          demandOption: true,
+        })
+        .positional("key", {
+          type: "string",
+          demandOption: true,
+          describe: "e.g. db/source-list/source-name",
+        })
+        .positional("value", { type: "string", describe: "Value for `set`" })
+        .option("layer", {
+          type: "string",
+          choices: ["system", "user"] as const,
+          default: "system" as const,
+        })
+        .option("type", {
+          type: "string",
+          choices: ["string", "int32", "bool"] as const,
+          default: "string" as const,
+          describe: "Value type for `set`",
+        }),
+    async (argv) => {
+      const client = new SamsungTvClient();
+      if (argv.action === "get") {
+        const out = await client.vconfGet(argv.key, argv.layer);
+        outputResult({ layer: argv.layer, key: argv.key, output: out }, argv.json, out);
+        return;
+      }
+      if (argv.value === undefined) throw new Error("Missing value for `vconf set`.");
+      const out = await client.vconfSet(argv.key, argv.value, argv.type, argv.layer);
+      outputResult({ ok: true, layer: argv.layer, key: argv.key, output: out }, argv.json, out);
+    },
+  )
+  .command(
+    "exec <cmd>",
+    "Run a shell command directly on the target TV (ADB shell on GTV, Vetro root /exec on Samsung)",
+    (y) => y.positional("cmd", { type: "string", demandOption: true }),
+    async (argv) => {
+      if (argv.target === "gtv") {
+        const output = new GtvClient().shell(argv.cmd, 20_000);
+        outputResult({ target: "gtv", output }, argv.json, output.trimEnd());
+        return;
+      }
+      const res = await new SamsungTvClient().exec(argv.cmd, 20_000);
+      outputResult(res, argv.json, (res.output || res.stderr).trimEnd());
     },
   )
   .command(

@@ -5,6 +5,7 @@ import {
   parseAndroidUiXml,
   parseOcrScreen,
   planDirectionStep,
+  scaleNormalizedBounds,
 } from "./tvScreenParser";
 
 describe("parseAndroidUiXml", () => {
@@ -43,6 +44,19 @@ describe("parseAndroidUiXml", () => {
       checked: true,
       focused: false,
     });
+  });
+
+  test("prefers visible descendant text over generic icon content-desc", () => {
+    const xml = `<hierarchy rotation="0">
+  <node text="" focusable="true" focused="true" clickable="true" bounds="[40,300][300,380]">
+    <node text="" content-desc="Header icon" focusable="false" clickable="false" bounds="[50,315][90,355]" />
+    <node text="Subscriptions" focusable="false" clickable="false" bounds="[100,315][280,355]" />
+  </node>
+</hierarchy>`;
+
+    const screen = parseAndroidUiXml(xml);
+    expect(screen.focused).toBe("Subscriptions");
+    expect(screen.items[0]).toMatchObject({ label: "Subscriptions", subtitle: undefined });
   });
 });
 
@@ -122,10 +136,57 @@ describe("parseOcrScreen", () => {
       focused: true,
     });
   });
+
+  test("filters translucent background bleed-through when opaque OSD menu items are present", () => {
+    const screen = parseOcrScreen(
+      {
+        width: 1920,
+        height: 1080,
+        items: [
+          {
+            text: "Picture",
+            confidence: 1,
+            bounds: [200, 300, 350, 330],
+            bgLum: 0.95,
+            avgAlpha: 0.96,
+            alphaRatio: 1,
+          },
+          {
+            text: "Sound",
+            confidence: 1,
+            bounds: [200, 400, 340, 430],
+            bgLum: 0.1,
+            avgAlpha: 0.94,
+            alphaRatio: 1,
+          },
+          {
+            text: "THE POLAR EXPRESS",
+            confidence: 0.9,
+            bounds: [1200, 600, 1550, 640],
+            bgLum: 0.4,
+            avgAlpha: 0.22,
+            alphaRatio: 0.3,
+          },
+        ],
+      },
+      { target: "samsung" },
+    );
+
+    expect(screen.items.map((i) => i.label)).toEqual(["Picture", "Sound"]);
+  });
 });
 
-describe("matchScreenItem and planDirectionStep", () => {
-  test("prefers exact matches over substring matches and plans horizontal, vertical, and pane steps", () => {
+describe("matchScreenItem, scaleNormalizedBounds, and batched planDirectionStep", () => {
+  test("scales Gemini 0..1000 normalized boxes into 1920x1080 pixels while passing pixel boxes through", () => {
+    expect(scaleNormalizedBounds([500, 500, 1000, 1000], 1920, 1080)).toEqual([
+      960, 540, 1920, 1080,
+    ]);
+    expect(scaleNormalizedBounds([1200, 300, 1500, 360], 1920, 1080)).toEqual([
+      1200, 300, 1500, 360,
+    ]);
+  });
+
+  test("batches multi-row vertical and horizontal jumps in one move", () => {
     const screen = parseOcrScreen(
       {
         width: 1920,
@@ -134,23 +195,37 @@ describe("matchScreenItem and planDirectionStep", () => {
           { text: "Network Status", confidence: 1, bounds: [204, 438, 385, 460], bgLum: 1.0 },
           { text: "Restart", confidence: 1, bounds: [452, 438, 541, 463], bgLum: 0.08 },
           { text: "Picture", confidence: 1, bounds: [204, 539, 301, 564], bgLum: 0.09 },
+          { text: "Sound", confidence: 1, bounds: [204, 642, 293, 667], bgLum: 0.09 },
+          { text: "Connections", confidence: 1, bounds: [204, 745, 371, 770], bgLum: 0.09 },
+          { text: "Advanced Features", confidence: 1, bounds: [204, 848, 460, 876], bgLum: 0.09 },
           { text: "Picture Mode", confidence: 1, bounds: [900, 539, 1120, 564], bgLum: 0.09 },
         ],
       },
       { target: "samsung" },
     );
 
-    const picture = matchScreenItem(screen.items, "picture");
-    expect(picture?.label).toBe("Picture");
+    const advanced = matchScreenItem(screen.items, "Advanced Features");
+    expect(planDirectionStep(screen, advanced!)).toMatchObject({
+      action: "key",
+      key: "down",
+      count: 4,
+    });
 
     const restart = matchScreenItem(screen.items, "restart");
-    expect(planDirectionStep(screen, restart!)).toMatchObject({ action: "key", key: "right" });
-    expect(planDirectionStep(screen, picture!)).toMatchObject({ action: "key", key: "down" });
+    expect(planDirectionStep(screen, restart!)).toMatchObject({
+      action: "key",
+      key: "right",
+      count: 1,
+    });
 
     const rightPane = matchScreenItem(screen.items, "Picture Mode");
-    expect(planDirectionStep(screen, rightPane!)).toMatchObject({ action: "key", key: "right" });
+    expect(planDirectionStep(screen, rightPane!)).toMatchObject({
+      action: "key",
+      key: "right",
+      count: 1,
+    });
 
     const current = matchScreenItem(screen.items, "@e1");
-    expect(planDirectionStep(screen, current!)).toMatchObject({ action: "ok" });
+    expect(planDirectionStep(screen, current!)).toMatchObject({ action: "ok", count: 1 });
   });
 });
