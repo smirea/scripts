@@ -181,6 +181,12 @@ export const SCRIPT_COMMANDS = [
     description:
       "Scaffold a new app or repository under ~/code from shared Bun, Svelte 5, WXT, or Swift templates.",
   },
+  {
+    name: "fancyleds",
+    source: "src/fancyleds.ts",
+    description:
+      "Control the FancyLEDs 3-Port HDMI 2.1 Sync Box directly over local LAN via Tuya 3.5 with no cloud app.",
+  },
 ] as const satisfies ScriptCommand[];
 
 export function findScriptCommand(name: string): ScriptCommand | undefined {
