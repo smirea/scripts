@@ -6,8 +6,9 @@ import { convert } from "html-to-text";
 
 import env from "./env";
 
-const inboxes = ["email-save", "spam"] as const;
-type Inbox = (typeof inboxes)[number];
+import { inboxes, type Inbox } from "../cloudflare-workers/email-save/src/inboxes";
+
+const inboxChoices = inboxes.map((name, index) => `${name} (${index})`).join(", ");
 
 interface InboxStats {
   total_emails: number;
@@ -57,10 +58,10 @@ async function run(): Promise<void> {
         const inbox =
           inboxes.find((inbox) => inbox === value) ??
           (/^\d+$/.test(value) ? inboxes[Number(value)] : undefined);
-        if (!inbox) throw new Error("Inbox must be email-save (0) or spam (1).");
+        if (!inbox) throw new Error(`Choose an inbox: ${inboxChoices}.`);
         return inbox;
       },
-      describe: "Inbox name or index: email-save (0), spam (1); also set with EMAIL_INBOX.",
+      describe: `Inbox name or index: ${inboxChoices}; also set with EMAIL_INBOX.`,
     })
     .command(
       "list",

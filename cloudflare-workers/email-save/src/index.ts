@@ -1,4 +1,5 @@
 import PostalMime from "postal-mime";
+import { inboxes, type Inbox } from "./inboxes";
 
 interface Env {
   ALLOWED_SENDERS: string;
@@ -6,8 +7,6 @@ interface Env {
   EMAIL_BUCKET: R2Bucket;
   READ_TOKEN?: string;
 }
-
-type Inbox = "email-save" | "spam";
 
 interface ForwardedHeaders {
   from?: string;
@@ -82,9 +81,13 @@ const encoder = new TextEncoder();
 export default {
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
     const recipient = message.to.trim().toLowerCase();
-    const inbox = recipient === "spam@stf.lol" ? "spam" : "email-save";
-    if (recipient !== "spam@stf.lol" && recipient !== "email-save@stf.lol") {
+    const inbox = inboxes.find((name) => recipient === `${name}@stf.lol`);
+    if (!inbox) {
       message.setReject("Unknown inbox.");
+      return;
+    }
+    if (inbox === "chat" && message.rawSize > 256 * 1024) {
+      message.setReject("Message too large for the Ember inbox.");
       return;
     }
     const raw = await new Response(message.raw).arrayBuffer();
@@ -94,6 +97,22 @@ export default {
     if (inbox === "email-save" && !isAllowedSender(fromAddr, env.ALLOWED_SENDERS)) {
       console.log(`Ignoring email from disallowed sender: ${fromAddr}`);
       return;
+    }
+
+    if (inbox === "chat") {
+      // Cloudflare prepends its own result. Later fields can be supplied by the sender.
+      const auth = parsed.headers.find(({ key }) => key === "authentication-results")?.value;
+      if (
+        !/^(?:chat@stf\.lol|[^@]+@(?:[a-z0-9-]+\.)*cloudflare\.com)$/i.test(
+          parsed.from?.address ?? "",
+        ) ||
+        !auth ||
+        !/^mx\.cloudflare\.net\s*;/i.test(auth) ||
+        !/;\s*dmarc=pass(?:\s|;|$)/i.test(auth)
+      ) {
+        message.setReject("This inbox only receives authenticated Ember and Cloudflare mail.");
+        return;
+      }
     }
 
     const receivedAt = new Date().toISOString();
@@ -119,9 +138,10 @@ export default {
     }
 
     const url = new URL(request.url);
-    const inbox = url.searchParams.get("inbox") ?? "email-save";
-    if (inbox !== "email-save" && inbox !== "spam") {
-      return json({ error: "invalid_inbox", choices: ["email-save", "spam"] }, 400);
+    const requested = url.searchParams.get("inbox") ?? "email-save";
+    const inbox = inboxes.find((name) => name === requested);
+    if (!inbox) {
+      return json({ error: "invalid_inbox", choices: inboxes }, 400);
     }
 
     if (request.method === "GET" && url.pathname === "/stats") {

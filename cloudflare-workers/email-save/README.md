@@ -1,13 +1,13 @@
 # email-save Cloudflare Worker
 
-Stores mail sent to `email-save@stf.lol` and `spam@stf.lol` in one R2 bucket and one D1 database. An indexed `inbox` field selects each address's mail independently of original or forwarded recipients. Deduplication keys and R2 object IDs are scoped by inbox; existing `email-save` IDs are preserved.
+Stores mail sent to `email-save@stf.lol`, `spam@stf.lol`, and `chat@stf.lol` in one R2 bucket and one D1 database. An indexed `inbox` field selects each address's mail independently of original or forwarded recipients. Deduplication keys and R2 object IDs are scoped by inbox; existing `email-save` IDs are preserved.
 
 `email-save@stf.lol` accepts approved senders only:
 
 - `steven.mirea@gmail.com`
 - `me@stefanmirea.com`
 
-`spam@stf.lol` accepts mail from any sender. Both inboxes require the same read token for API access.
+`spam@stf.lol` accepts mail from any sender. `chat@stf.lol` accepts messages up to 256 KiB from `chat@stf.lol` and Cloudflare with a passing DMARC result. All inboxes require the same read token for API access.
 
 The Worker stores the raw `.eml`, headers, parsed text/html bodies, and attachments in R2. D1 stores query metadata and thread hints.
 
@@ -52,6 +52,13 @@ wrangler email routing rules create stf.lol \
   --match-value spam@stf.lol \
   --action-type worker \
   --action-value email-save
+wrangler email routing rules create stf.lol \
+  --name chat \
+  --match-type literal \
+  --match-field to \
+  --match-value chat@stf.lol \
+  --action-type worker \
+  --action-value email-save
 ```
 
 `wrangler email routing enable stf.lol` replaces the current MX records for the domain with Cloudflare Email Routing records.
@@ -75,13 +82,14 @@ All endpoints require:
 Authorization: Bearer <READ_TOKEN>
 ```
 
-All endpoints accept `?inbox=email-save` (the default) or `?inbox=spam`. This also applies to reading metadata, bodies, raw emails, and headers; IDs are looked up only in the selected inbox.
+All endpoints accept `?inbox=email-save` (the default), `?inbox=spam`, or `?inbox=chat`. This also applies to reading metadata, bodies, raw emails, and headers; IDs are looked up only in the selected inbox.
 
-The CLI uses the same Worker URL and token for both inboxes:
+The CLI uses the same Worker URL and token for all inboxes:
 
 ```sh
 email-inbox
 email-inbox list -i spam
+email-inbox read -i chat
 email-inbox -i 1 read 0
 email-inbox --inbox 0 read 2
 EMAIL_INBOX=spam email-inbox read
@@ -90,7 +98,7 @@ EMAIL_INBOX=spam email-inbox list --inbox email-save
 email-inbox raw <id> -i spam -o message.eml
 ```
 
-With no command, the CLI prints totals and the latest email date/time for both inboxes, followed by help. Inbox names and zero-based indexes both work with `--inbox` and `EMAIL_INBOX`: `0` is `email-save`, `1` is `spam`. `read` accepts an email id or a zero-based index in the selected inbox, ordered newest first like the unfiltered `list` table. Index `0` is the latest email and is the default when omitted. Indexes shift when new emails arrive; ids remain stable. `read --format=text|html|json` defaults to text. Missing or blank text bodies fall back to readable HTML converted to text with links preserved; missing or blank HTML bodies fall back to text. `--no-fallback` prints only the selected body. JSON returns metadata, attachments, and both original bodies without conversion. `list --format=text|json` defaults to a text table. `GET /stats?inbox=spam` returns `total_emails` and `last_email_at` (`null` for an empty inbox); totals include all saved emails, independent of the list limit. `GET /emails` accepts a non-negative integer `offset` (default `0`) alongside `limit`.
+With no command, the CLI prints totals and the latest email date/time for all inboxes, followed by help. Inbox names and zero-based indexes both work with `--inbox` and `EMAIL_INBOX`: `0` is `email-save`, `1` is `spam`, and `2` is `chat`. `read` accepts an email id or a zero-based index in the selected inbox, ordered newest first like the unfiltered `list` table. Index `0` is the latest email and is the default when omitted. Indexes shift when new emails arrive; ids remain stable. `read --format=text|html|json` defaults to text. Missing or blank text bodies fall back to readable HTML converted to text with links preserved; missing or blank HTML bodies fall back to text. `--no-fallback` prints only the selected body. JSON returns metadata, attachments, and both original bodies without conversion. `list --format=text|json` defaults to a text table. `GET /stats?inbox=spam` returns `total_emails` and `last_email_at` (`null` for an empty inbox); totals include all saved emails, independent of the list limit. `GET /emails` accepts a non-negative integer `offset` (default `0`) alongside `limit`.
 
 List recent emails:
 
