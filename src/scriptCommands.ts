@@ -193,6 +193,12 @@ export const SCRIPT_COMMANDS = [
     description:
       "Control the FancyLEDs 3-Port HDMI 2.1 Sync Box directly over local LAN via Tuya 3.5 with no cloud app.",
   },
+  {
+    name: "tv-controller",
+    source: "src/tv-controller.ts",
+    description:
+      "Inspect and multi-step navigate Google TV (ADB a11y/OCR) and rooted Samsung TV (Vetro OSD/OCR/settings) without loading raw screenshots.",
+  },
 ] as const satisfies ScriptCommand[];
 
 export function findScriptCommand(name: string): ScriptCommand | undefined {
