@@ -3,7 +3,7 @@ import { deliverChannel } from "./channel";
 import { inboxes, type Inbox } from "./inboxes";
 
 interface Env {
-  EMBER: Fetcher;
+  CHAT: Fetcher;
   ALLOWED_SENDERS: string;
   DB: D1Database;
   EMAIL_BUCKET: R2Bucket;
@@ -84,14 +84,14 @@ export default {
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
     const recipient = message.to.trim().toLowerCase();
     const tagged = /^chat\+([^@]*)@stf\.lol$/.exec(recipient);
-    if (tagged) return deliverChannel(message, env.EMBER, tagged[1]!);
+    if (tagged) return deliverChannel(message, env.CHAT, tagged[1]!);
     const inbox = inboxes.find((name) => recipient === `${name}@stf.lol`);
     if (!inbox) {
       message.setReject("Unknown inbox.");
       return;
     }
     if (inbox === "chat" && message.rawSize > 256 * 1024) {
-      message.setReject("Message too large for the Ember inbox.");
+      message.setReject("Message too large for the Workroom inbox.");
       return;
     }
     const raw = await new Response(message.raw).arrayBuffer();
@@ -114,7 +114,7 @@ export default {
         !/^mx\.cloudflare\.net\s*;/i.test(auth) ||
         !/;\s*dmarc=pass(?:\s|;|$)/i.test(auth)
       ) {
-        message.setReject("This inbox only receives authenticated Ember and Cloudflare mail.");
+        message.setReject("This inbox only receives authenticated Workroom and Cloudflare mail.");
         return;
       }
     }

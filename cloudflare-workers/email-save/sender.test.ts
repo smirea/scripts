@@ -9,7 +9,7 @@ const result = (value: string) => ({
 });
 const pass = result("mx.cloudflare.net; dkim=pass; dmarc=pass (p=reject) header.from=example.org");
 
-test("only a matching envelope and From mailbox can speak for the Ember account", () => {
+test("only a matching envelope and From mailbox can speak for the Workroom account", () => {
   expect(authenticatedAddress([pass], address, "alex@example.org")).toBe(address);
   expect(authenticatedAddress([pass], address, "another@example.org")).toBeNull();
   expect(authenticatedAddress([pass], "alex@other.org", "alex@other.org")).toBeNull();

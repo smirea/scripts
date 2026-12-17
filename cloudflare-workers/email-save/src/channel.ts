@@ -11,7 +11,7 @@ function addresses(list: Address[] = []): string {
     .join(", ");
 }
 
-const unavailable = "Ember could not confirm delivery. Please try again later.";
+const unavailable = "Workroom could not confirm delivery. Please try again later.";
 
 async function decline(message: ForwardableEmailMessage, email: Email, reason: string) {
   const reference = email.messageId;
@@ -27,9 +27,9 @@ async function decline(message: ForwardableEmailMessage, email: Email, reason: s
   )
     return message.setReject(reason.split("\n")[0]!);
   const raw = [
-    "From: Ember <chat@stf.lol>",
+    "From: Workroom <chat@stf.lol>",
     "To: " + message.from,
-    "Subject: Ember could not post your email",
+    "Subject: Workroom could not post your email",
     "Message-ID: <" + crypto.randomUUID() + "@stf.lol>",
     "In-Reply-To: " + reference,
     "Auto-Submitted: auto-replied",
@@ -92,7 +92,7 @@ export async function deliverChannel(
     parsed ?? (await readHeaders(raw ? new Response(raw).body! : message.raw).catch(() => null));
   const error = oversized
     ? "Channel email exceeds 8 MiB. Send a smaller message."
-    : "Ember could not read this email. Please resend it in plain text.";
+    : "Workroom could not read this email. Please resend it in plain text.";
   if (!email) return message.setReject(error);
   const from = email.headers.filter((h) => h.key === "from");
   const sender =
@@ -104,8 +104,8 @@ export async function deliverChannel(
       "Sender authentication failed. Use matching From and envelope addresses with DMARC, or aligned DKIM and SPF if the domain has no DMARC policy.",
     );
   if (!parsed || !raw) return decline(message, email, error);
-  if (!/^[a-z0-9_.-]{1,59}$/.test(channel))
-    return decline(message, email, "Use chat+channel-name@stf.lol or the channel ID from its URL.");
+  if (!/^[a-f0-9]{16}\.[a-f0-9]{16}$/.test(channel))
+    return decline(message, email, "Use the forwarding address shown in the Workroom channel.");
   if (email.attachments.length > 10)
     return decline(
       message,
@@ -143,7 +143,7 @@ export async function deliverChannel(
         file.filename || `attachment-${i + 1}`,
       );
     }
-    const result = await service.fetch("https://ember/inbound", { method: "POST", body: data });
+    const result = await service.fetch("https://chat/inbound", { method: "POST", body: data });
     if (result.status === 204) return;
     reason = result.status === 422 ? await result.text() : unavailable;
   } catch {

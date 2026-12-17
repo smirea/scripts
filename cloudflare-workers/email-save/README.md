@@ -11,25 +11,25 @@ Stores mail sent to `email-save@stf.lol`, `spam@stf.lol`, and `chat@stf.lol` in 
 
 The Worker stores the raw `.eml`, headers, parsed text/html bodies, and attachments in R2. D1 stores query metadata and thread hints.
 
-## Ember channels
+## Workroom channels
 
 With [subaddressing](https://developers.cloudflare.com/email-service/configuration/email-routing-addresses/#subaddressing)
-enabled on `stf.lol`, the existing `chat@stf.lol` rule also receives `chat+<channel>@stf.lol`.
-Tagged mail goes directly to Ember and stays out of this archive. The envelope sender must
-match the single From mailbox. Cloudflare's first Authentication-Results field must report
-a DMARC pass. If the domain has no policy (`dmarc=none`), require both a DKIM pass for the
-exact From domain and an SPF pass for the envelope mailbox. Ember matches the sender to an
-active member's saved addresses and checks channel membership for each delivery. Use lowercase
-names with hyphens for spaces, or use the room ID from the channel URL. Each email can carry
+enabled on `stf.lol`, the existing `chat@stf.lol` rule also receives
+`chat+<workspace ID>.<channel ID>@stf.lol`. Copy the address from the channel in
+[Workroom](https://chat.stf.lol). Each ID is 16 lowercase hexadecimal characters.
+Tagged mail goes directly to the channel and stays out of this archive.
+
+The envelope sender must match the single From mailbox. Cloudflare's first
+Authentication-Results field must report a DMARC pass. If the domain has no policy
+(`dmarc=none`), require both a DKIM pass for the exact From domain and an SPF pass
+for the envelope mailbox. Workroom checks that the sender is a member's account
+email in the destination workspace and rejects direct messages. Each email can carry
 up to ten files and total 8 MiB including MIME encoding.
 
-Members add and remove sender addresses in their Ember profile.
-
-Deploy `ember` with the `ChannelEmail` entrypoint before deploying this Worker. Its
-`EMBER` service binding is private. No catch-all rule, channel list or shared HTTP token
-is needed. The Worker replies with the rejection reason when safe and uses an SMTP
-rejection when automatic replies are suppressed, unavailable or unsafe. Keep the bare
-`chat@` rule in place for outbound Ember mail and Cloudflare notices.
+Deploy the `chat` Worker with its `ChannelEmail` entrypoint before deploying this
+Worker. The `CHAT` service binding is private. If delivery fails, the Worker replies
+with the reason when safe and uses an SMTP rejection otherwise. The bare `chat@`
+inbox still receives authenticated notices independently.
 
 ## Thread Tracking
 
