@@ -18,8 +18,8 @@ enabled on `stf.lol`, the existing `chat@stf.lol` rule also receives `chat+<chan
 Tagged mail goes directly to Ember and stays out of this archive. The envelope sender must
 match the single From mailbox. Cloudflare's first Authentication-Results field must report
 a DMARC pass. If the domain has no policy (`dmarc=none`), require both a DKIM pass for the
-exact From domain and an SPF pass for the envelope mailbox. Ember checks the account's
-verified primary address, sender list and channel membership for each delivery. Use lowercase
+exact From domain and an SPF pass for the envelope mailbox. Ember matches the sender to an
+active member's saved addresses and checks channel membership for each delivery. Use lowercase
 names with hyphens for spaces, or use the room ID from the channel URL. Each email can carry
 up to ten files and total 8 MiB including MIME encoding.
 
