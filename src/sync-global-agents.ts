@@ -64,13 +64,14 @@ export function renderScriptsFyi(commands: readonly ScriptCommand[] = SCRIPT_COM
   const lines = entries
     .filter((entry) => !entry.hidden)
     .map((entry) => {
-      const label = entry.names.map((name) => `\`${name}\``).join(" / ");
-      return entry.description ? `- ${label} [${entry.description}]` : `- ${label}`;
+      const label = entry.names.map((name) => `\`${name}\``).join("/");
+      return entry.description ? `- ${label} ${entry.description}` : `- ${label}`;
     });
 
   return [
     START_MARKER,
-    "FYI: Personal CLI scripts live in `~/code/scripts` (on PATH in `~/bin`); run `<script> --help` or check `~/code/scripts` to investigate further. Available scripts (auto-updated from `smirea/scripts`):",
+    "Personal commands from `~/code/scripts` are on PATH. Run `<script> --help` for details.",
+    "",
     ...lines,
     END_MARKER,
   ].join("\n");
