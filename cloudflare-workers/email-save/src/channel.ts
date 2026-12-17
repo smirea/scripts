@@ -133,6 +133,7 @@ export async function deliverChannel(
         date: email.date,
         text: email.text,
         html: email.html,
+        contentIds: email.attachments.map((file) => file.contentId),
       }),
     );
     for (const [i, file] of email.attachments.entries()) {
