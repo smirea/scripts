@@ -1,7 +1,9 @@
 import PostalMime from "postal-mime";
+import { deliverChannel } from "./channel";
 import { inboxes, type Inbox } from "./inboxes";
 
 interface Env {
+  EMBER: Fetcher;
   ALLOWED_SENDERS: string;
   DB: D1Database;
   EMAIL_BUCKET: R2Bucket;
@@ -81,6 +83,8 @@ const encoder = new TextEncoder();
 export default {
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
     const recipient = message.to.trim().toLowerCase();
+    const tagged = /^chat\+([^@]*)@stf\.lol$/.exec(recipient);
+    if (tagged) return deliverChannel(message, env.EMBER, tagged[1]!);
     const inbox = inboxes.find((name) => recipient === `${name}@stf.lol`);
     if (!inbox) {
       message.setReject("Unknown inbox.");

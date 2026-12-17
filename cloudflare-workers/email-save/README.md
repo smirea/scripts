@@ -11,6 +11,22 @@ Stores mail sent to `email-save@stf.lol`, `spam@stf.lol`, and `chat@stf.lol` in 
 
 The Worker stores the raw `.eml`, headers, parsed text/html bodies, and attachments in R2. D1 stores query metadata and thread hints.
 
+## Ember channels
+
+With [subaddressing](https://developers.cloudflare.com/email-service/configuration/email-routing-addresses/#subaddressing)
+enabled on `stf.lol`, the existing `chat@stf.lol` rule also receives `chat+<channel>@stf.lol`.
+Tagged mail goes directly to Ember and stays out of this archive. Cloudflare's first
+Authentication-Results field must report a DMARC pass and the envelope sender must match
+the single From mailbox. Ember checks the verified account and current channel membership
+for each delivery. Use lowercase names with hyphens for spaces, or use the room ID from
+the channel URL. Each email can carry up to ten files and total 8 MiB including MIME encoding.
+
+Deploy `ember` with the `ChannelEmail` entrypoint before deploying this Worker. Its
+`EMBER` service binding is private. No catch-all rule, channel list or shared HTTP token
+is needed. The Worker replies with the rejection reason when safe and uses an SMTP
+rejection when automatic replies are suppressed, unavailable or unsafe. Keep the bare
+`chat@` rule in place for outbound Ember mail and Cloudflare notices.
+
 ## Thread Tracking
 
 Forwarded Gmail messages do not expose Gmail's internal thread ID over SMTP. This Worker tracks the best available hints:
