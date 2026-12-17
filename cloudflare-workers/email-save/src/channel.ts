@@ -106,15 +106,6 @@ export async function deliverChannel(
   if (!parsed || !raw) return decline(message, email, error);
   if (!/^[a-z0-9_.-]{1,59}$/.test(channel))
     return decline(message, email, "Use chat+channel-name@stf.lol or the channel ID from its URL.");
-  if (
-    /^verify-[a-z0-9_-]{32}$/.test(channel) &&
-    (email.to?.length !== 1 || email.to[0]?.address?.toLowerCase() !== message.to.toLowerCase())
-  )
-    return decline(
-      message,
-      email,
-      "Send directly to the verification address in your Ember profile.",
-    );
   if (email.attachments.length > 10)
     return decline(
       message,
