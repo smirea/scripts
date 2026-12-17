@@ -57,13 +57,24 @@ export function authenticatedAddress(
   if (!auth) return null;
   const [server, ...fields] = results(auth.value);
   const dmarc = fields.filter((field) => /^dmarc\s*=/i.test(field));
-  if (
-    server?.toLowerCase() !== "mx.cloudflare.net" ||
-    dmarc.length !== 1 ||
-    !/^dmarc\s*=\s*pass(?:\s|$)/i.test(dmarc[0]!)
-  )
-    return null;
-  const domain = /\bheader\.from\s*=\s*(\S+)/i.exec(dmarc[0]!)?.[1];
-  if (domain && domain.toLowerCase() !== from.split("@")[1]?.toLowerCase()) return null;
-  return from;
+  if (server?.toLowerCase() !== "mx.cloudflare.net" || dmarc.length !== 1) return null;
+  const domain = from.toLowerCase().split("@")[1]!;
+  const reported = /\sheader\.from\s*=\s*(\S+)/i.exec(dmarc[0]!)?.[1]?.toLowerCase();
+  if (reported && reported !== domain) return null;
+  if (/^dmarc\s*=\s*pass(?:\s|$)/i.test(dmarc[0]!)) return from;
+  if (!/^dmarc\s*=\s*none\s/i.test(dmarc[0]!) || reported !== domain) return null;
+
+  // Without a published policy require both identities. An SPF pass for HELO
+  // or a signature from a forwarding service doesn't authenticate this sender.
+  const signed = fields.some(
+    (field) =>
+      /^dkim\s*=\s*pass\s/i.test(field) &&
+      /\sheader\.d\s*=\s*(\S+)/i.exec(field)?.[1]?.toLowerCase() === domain,
+  );
+  const mailed = fields.some(
+    (field) =>
+      /^spf\s*=\s*pass\s/i.test(field) &&
+      /\ssmtp\.mailfrom\s*=\s*(\S+)/i.exec(field)?.[1]?.toLowerCase() === envelope.toLowerCase(),
+  );
+  return signed && mailed ? from : null;
 }

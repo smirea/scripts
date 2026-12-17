@@ -15,11 +15,17 @@ The Worker stores the raw `.eml`, headers, parsed text/html bodies, and attachme
 
 With [subaddressing](https://developers.cloudflare.com/email-service/configuration/email-routing-addresses/#subaddressing)
 enabled on `stf.lol`, the existing `chat@stf.lol` rule also receives `chat+<channel>@stf.lol`.
-Tagged mail goes directly to Ember and stays out of this archive. Cloudflare's first
-Authentication-Results field must report a DMARC pass and the envelope sender must match
-the single From mailbox. Ember checks the verified account and current channel membership
+Tagged mail goes directly to Ember and stays out of this archive. The envelope sender must
+match the single From mailbox. Cloudflare's first Authentication-Results field must report
+a DMARC pass. If the domain has no policy (`dmarc=none`), require both a DKIM pass for the
+exact From domain and an SPF pass for the envelope mailbox. Ember checks the verified
+primary or extra address and current channel membership
 for each delivery. Use lowercase names with hyphens for spaces, or use the room ID from
 the channel URL. Each email can carry up to ten files and total 8 MiB including MIME encoding.
+
+Members verify each address by sending a blank message to the one-time `chat+verify-…@stf.lol`
+address in their Ember profile. It must be the sole To address. Ember consumes verification
+messages privately. Members can add and remove addresses without a Worker deployment.
 
 Deploy `ember` with the `ChannelEmail` entrypoint before deploying this Worker. Its
 `EMBER` service binding is private. No catch-all rule, channel list or shared HTTP token

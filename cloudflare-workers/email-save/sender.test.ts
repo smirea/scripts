@@ -26,3 +26,20 @@ test("a sender cannot supply a DMARC pass in another field, a comment or a quote
     expect(authenticatedAddress([result(value), pass], address, address)).toBeNull();
   }
 });
+
+test("a domain without DMARC needs both aligned DKIM and SPF for the exact envelope mailbox", () => {
+  const auth =
+    "mx.cloudflare.net; dkim=pass header.d=example.org; dmarc=none header.from=example.org policy.dmarc=none; spf=none smtp.helo=mail.example.net; spf=pass smtp.mailfrom=alex@example.org";
+  expect(authenticatedAddress([result(auth)], address, address)).toBe(address);
+  for (const mismatch of [
+    auth.replace("dmarc=none", "dmarc=fail"),
+    auth.replace("header.d=example.org", "header.d=another.org"),
+    auth.replace("dkim=pass", "dkim=fail"),
+    auth.replace("spf=pass", "spf=fail"),
+    auth.replace("alex@", "sam@"),
+    auth.replace("smtp.mailfrom", "smtp.helo"),
+    auth.replace("dmarc=none", "dmarc=temperror"),
+  ]) {
+    expect(authenticatedAddress([result(mismatch)], address, address)).toBeNull();
+  }
+});
