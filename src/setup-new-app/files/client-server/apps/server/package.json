@@ -14,7 +14,6 @@
   },
   "dependencies": {
     "@repo/shared": "workspace:*",
-    "es-toolkit": "^1.53.2",
-    "zod": "^4.6.7"
+    "es-toolkit": "^1.53.2"
   }
 }

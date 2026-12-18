@@ -131,12 +131,21 @@ function scaffoldTooling() {
   copyTree("tooling");
 }
 
-// env-manager writes readers as generated output, so skip linting them.
-function ignoreEnvReaders(readers: string[]) {
+// Declare the reader and its Zod dependency together so each workspace can run generation.
+function setupTypeScriptEnvTarget(
+  directory: string,
+  reader: string,
+  dependencies: "dependencies" | "devDependencies",
+) {
+  disk.updateJsonFile(`${directory}/package.json`, (data) => ({
+    ...data,
+    [dependencies]: { ...data[dependencies], zod: "^4.6.7" },
+  }));
   disk.updateJsonFile(".oxlintrc.json", (data) => ({
     ...data,
-    ignorePatterns: [...data.ignorePatterns, ...readers],
+    ignorePatterns: [...data.ignorePatterns, `${directory}/${reader}`],
   }));
+  return `# env-manager target: ${directory} format=ts path=.env.local generate=${reader}`;
 }
 
 // CI never runs env-manager, so no per-target values file exists there. A script that runs from a subdirectory, and
@@ -700,7 +709,7 @@ function scaffoldApp(args: ScaffoldArgs) {
         textBlock`
         # env-manager: ${args.slug}
         ${additions.header || "# env-manager local:true"}
-        # env-manager target: apps/web format=ts path=.env.local generate=env.ts
+        ${setupTypeScriptEnvTarget("apps/web", "env.ts", "devDependencies")}
 
         # env-manager targets: apps/web
         WEB_PORT=${network.clientPort} # {int:min(1),max(65535)}
@@ -708,7 +717,6 @@ function scaffoldApp(args: ScaffoldArgs) {
         ${additions.body ? "\n" + additions.body : ""}
       `,
       );
-      ignoreEnvReaders(["apps/web/env.ts"]);
       disk.updateJsonFile("package.json", (data) => ({
         ...data,
         type: "module",
@@ -752,8 +760,8 @@ function scaffoldApp(args: ScaffoldArgs) {
         textBlock`
 					# env-manager: ${args.slug}
 					${plan?.secrets.length ? additions.header : "# env-manager local:true"}
-					# env-manager target: apps/web format=ts path=.env.local generate=env.ts
-					# env-manager target: apps/server format=ts path=.env.local generate=src/env.ts
+					${setupTypeScriptEnvTarget("apps/web", "env.ts", "devDependencies")}
+					${setupTypeScriptEnvTarget("apps/server", "src/env.ts", "dependencies")}
 					${hasIos ? "# env-manager target: apps/ios format=swift path=Config/LocalSecrets.xcconfig generate=Config/check-env.sh" : ""}
 
 					${hasIos ? "# env-manager targets: apps/web,apps/ios\nAPI_URL=http://127.0.0.1:" + network.apiPort + " # {url}\n\n# env-manager targets: apps/web" : "# env-manager targets: apps/web\nAPI_URL=http://127.0.0.1:" + network.apiPort + " # {url}"}
@@ -810,7 +818,6 @@ function scaffoldApp(args: ScaffoldArgs) {
           content + "\n" + fs.readFileSync(assetFilePath("monorepo-swift/AGENTS.md"), "utf8"),
         );
       }
-      ignoreEnvReaders(["apps/web/env.ts", "apps/server/src/env.ts"]);
       break;
     }
     case "swift":
@@ -904,11 +911,6 @@ function scaffoldApp(args: ScaffoldArgs) {
   if (hasBunScaffold) {
     scaffoldTooling();
   }
-  if (hasEnv) {
-    // `init --local` would write local:true, which keeps a project that deploys out of storage.
-    if (!plan?.secrets.length) cmd("env-manager init --local");
-    cmd("env-manager gen --local");
-  }
   if (hasCi) scaffoldGithub(args, branch, hasBunScaffold, hasClientServer, clientServerNetwork);
   if (plan) {
     const productionNetwork = clientServerNetwork && {
@@ -934,6 +936,12 @@ function scaffoldApp(args: ScaffoldArgs) {
       cmd("bun add -D " + Array.from(new Set(devDependencies)).sort().join(" "));
   }
 
+  // Generation runs each reader, so its workspace must already have Zod installed.
+  if (hasEnv) {
+    // `init --local` would write local:true, which keeps a project that deploys out of storage.
+    if (!plan?.secrets.length) cmd("env-manager init --local");
+    cmd("env-manager gen --local");
+  }
   if (hasBunScaffold) {
     cmd("bun run lint");
     cmd("bun run typecheck");
