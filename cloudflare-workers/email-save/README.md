@@ -11,18 +11,20 @@ Stores mail sent to `email-save@stf.lol`, `spam@stf.lol`, and `chat@stf.lol` in 
 
 The Worker stores the raw `.eml`, headers, parsed text/html bodies, and attachments in R2. D1 stores query metadata and thread hints.
 
-## Workroom channels
+## SpeakEasy channels
 
 With [subaddressing](https://developers.cloudflare.com/email-service/configuration/email-routing-addresses/#subaddressing)
-enabled on `stf.lol`, the existing `chat@stf.lol` rule also receives
-`chat+<workspace ID>.<channel ID>@stf.lol`. Copy the address from the channel in
-[Workroom](https://chat.stf.lol). Each ID is 16 lowercase hexadecimal characters.
-Tagged mail goes directly to the channel and stays out of this archive.
+enabled on `stf.lol`, route both `chat@stf.lol` and `speakeasy@stf.lol` to this Worker.
+Send to `chat+<channel-name>@stf.lol` or `speakeasy+<channel-name>@stf.lol`.
+[SpeakEasy](https://chat.stf.lol) checks the sender’s memberships. If several
+workspaces match, it posts nothing and returns the explicit addresses for the
+reply. Either alias accepts a workspace slug, as in `chat+acme+updates@stf.lol`.
+Tagged mail stays out of this archive.
 
 The envelope sender must match the single From mailbox. Cloudflare's first
 Authentication-Results field must report a DMARC pass. If the domain has no policy
 (`dmarc=none`), require both a DKIM pass for the exact From domain and an SPF pass
-for the envelope mailbox. Workroom checks that the sender is a member's account
+for the envelope mailbox. SpeakEasy checks that the sender is a member's account
 email in the destination workspace and rejects direct messages. Each email can carry
 up to ten files and total 8 MiB including MIME encoding.
 
@@ -77,6 +79,13 @@ wrangler email routing rules create stf.lol \
   --match-type literal \
   --match-field to \
   --match-value chat@stf.lol \
+  --action-type worker \
+  --action-value email-save
+wrangler email routing rules create stf.lol \
+  --name speakeasy \
+  --match-type literal \
+  --match-field to \
+  --match-value speakeasy@stf.lol \
   --action-type worker \
   --action-value email-save
 ```

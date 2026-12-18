@@ -83,8 +83,8 @@ const encoder = new TextEncoder();
 export default {
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
     const recipient = message.to.trim().toLowerCase();
-    const tagged = /^chat\+([^@]*)@stf\.lol$/.exec(recipient);
-    if (tagged) return deliverChannel(message, env.CHAT, tagged[1]!);
+    if (/^(?:chat|speakeasy)\+[^@]*@stf\.lol$/.test(recipient))
+      return deliverChannel(message, env.CHAT, recipient);
     const inbox = inboxes.find((name) => recipient === `${name}@stf.lol`);
     if (!inbox) {
       message.setReject("Unknown inbox.");

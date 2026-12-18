@@ -11,7 +11,7 @@ function addresses(list: Address[] = []): string {
     .join(", ");
 }
 
-const unavailable = "Workroom could not confirm delivery. Please try again later.";
+const unavailable = "SpeakEasy could not confirm delivery. Please try again later.";
 
 async function decline(message: ForwardableEmailMessage, email: Email, reason: string) {
   const reference = email.messageId;
@@ -27,9 +27,9 @@ async function decline(message: ForwardableEmailMessage, email: Email, reason: s
   )
     return message.setReject(reason.split("\n")[0]!);
   const raw = [
-    "From: Workroom <chat@stf.lol>",
+    "From: SpeakEasy <chat@stf.lol>",
     "To: " + message.from,
-    "Subject: Workroom could not post your email",
+    "Subject: SpeakEasy could not post your email",
     "Message-ID: <" + crypto.randomUUID() + "@stf.lol>",
     "In-Reply-To: " + reference,
     "Auto-Submitted: auto-replied",
@@ -77,7 +77,7 @@ async function readHeaders(raw: ReadableStream<Uint8Array>) {
 export async function deliverChannel(
   message: ForwardableEmailMessage,
   service: Fetcher,
-  channel: string,
+  recipient: string,
 ) {
   const oversized = message.rawSize > 8 * 1024 * 1024;
   const raw = oversized ? null : await new Response(message.raw).arrayBuffer();
@@ -92,7 +92,7 @@ export async function deliverChannel(
     parsed ?? (await readHeaders(raw ? new Response(raw).body! : message.raw).catch(() => null));
   const error = oversized
     ? "Channel email exceeds 8 MiB. Send a smaller message."
-    : "Workroom could not read this email. Please resend it in plain text.";
+    : "SpeakEasy could not read this email. Please resend it in plain text.";
   if (!email) return message.setReject(error);
   const from = email.headers.filter((h) => h.key === "from");
   const sender =
@@ -104,8 +104,6 @@ export async function deliverChannel(
       "Sender authentication failed. Use matching From and envelope addresses with DMARC, or aligned DKIM and SPF if the domain has no DMARC policy.",
     );
   if (!parsed || !raw) return decline(message, email, error);
-  if (!/^[a-f0-9]{16}\.[a-f0-9]{16}$/.test(channel))
-    return decline(message, email, "Use the forwarding address shown in the Workroom channel.");
   if (email.attachments.length > 10)
     return decline(
       message,
@@ -125,7 +123,7 @@ export async function deliverChannel(
       "email",
       JSON.stringify({
         sender,
-        channel,
+        recipient,
         id,
         subject: email.subject?.trim() || "(No subject)",
         to: addresses(email.to),
