@@ -12,12 +12,14 @@ import {
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
-import { run } from "./shell";
+import { type Checkout, run } from "./shell";
 
 export type Device = {
   name: string;
   udid: string;
   state: string;
+  lastUsedAt?: string;
+  lastBootedAt?: string;
   dataPath: string;
   runtime: string;
 };
@@ -143,7 +145,7 @@ export function remove(device: Device) {
 }
 
 /** The worktree's simulator, created on the newest iOS runtime as its newest iPhone Pro when missing. */
-export function ensure(worktree: string, n?: number): Device {
+export async function ensure({ root: worktree, linked }: Checkout, n?: number, dryRun = false) {
   const all = devices();
   const takenByOther = (device: Device) => {
     const claimed = owner(device)?.worktree;
@@ -157,7 +159,27 @@ export function ensure(worktree: string, n?: number): Device {
   const existing = all.find(
     (device) => device.name === name && isPhone(device) && !takenByOther(device),
   );
-  if (existing) return existing;
+  // T3's device hub hides simulators without a usage timestamp, even by explicit UDID.
+  const firstBoot =
+    !existing || (existing.state === "Shutdown" && !existing.lastUsedAt && !existing.lastBootedAt);
+  if (dryRun) {
+    if (!existing) console.error(`Would create simulator ${name}.`);
+    if (linked) console.error(`Would claim ${name} for ${worktree}.`);
+    if (firstBoot) console.error(`Would boot ${name} for T3 Code.`);
+    return existing?.udid;
+  }
+
+  const device = existing ?? createSimulator(name);
+  // The main checkout never claims, so gc leaves the owner's own simulators alone.
+  if (linked) claim(device, worktree);
+  if (firstBoot) {
+    await waitForRoom(`booting ${name}`);
+    simctl("boot", device.udid);
+  }
+  return device.udid;
+}
+
+function createSimulator(name: string): Device {
   if (!hasSimctl())
     throw new Error(
       "This Mac has no Xcode, so it cannot create an iOS simulator. Install Xcode and run `sudo xcode-select -s /Applications/Xcode.app`, or run this on a Mac that has it.",

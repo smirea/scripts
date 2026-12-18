@@ -22,19 +22,18 @@ function here() {
 
 await createScript("agent-simulator")
   .usage(
-    "$0 <command>\n\nThe iOS simulators agent worktrees own. Driving them (taps, screenshots, recordings) is T3 Code's `device_open`; this only picks, limits, and cleans them up.",
+    "$0 <command>\n\nThe iOS simulators agent worktrees own. Driving them (taps, screenshots, recordings) is T3 Code's `device_open`; this picks, boots, limits, and cleans them up.",
   )
   .command(
     "udid [n]",
-    "Print this worktree's simulator UDID, creating and claiming it when needed",
+    "Print this worktree's simulator UDID, creating and claiming it as needed and booting it once for T3 Code",
     (y) =>
-      y.positional("n", { type: "number", describe: "an extra simulator, named <worktree>-<n>" }),
-    (argv) => {
-      const { root, linked } = here();
-      const device = ensure(root, argv.n);
-      // The main checkout never claims, so gc never shuts down or deletes the owner's own simulators.
-      if (linked) claim(device, root);
-      console.log(device.udid);
+      y
+        .positional("n", { type: "number", describe: "an extra simulator, named <worktree>-<n>" })
+        .option("dry-run", { type: "boolean", default: false }),
+    async (argv) => {
+      const udid = await ensure(here(), argv.n, argv.dryRun);
+      if (udid) console.log(udid);
     },
   )
   .command(
