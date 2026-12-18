@@ -5,7 +5,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
-import env from "./src/env";
+import { cachedJson, latestChunk, REFRESH_OPTION, startRawCache } from "./src/utils/rawCache";
 
 const ORIGIN = "https://www.airbnb.com";
 const QUERIES = {
@@ -18,11 +18,11 @@ const QUERIES = {
 type RecordValue = Record<string, any>;
 
 if (import.meta.main) {
-  void createScript("airbnb")
+  void searchCli()
     .option("refresh-session", {
       type: "boolean",
       default: false,
-      describe: "Refresh saved credentials from Chrome via Browser Gate before reading data.",
+      describe: "Refresh Chrome credentials for reservations and wishlists only.",
     })
     .command(
       "reservations [code]",
@@ -53,11 +53,188 @@ if (import.meta.main) {
         console.log(await wishlists(await createClient(args.refreshSession), args.id));
       },
     )
-    .demandCommand(1, "Choose reservations or wishlists.")
+    .demandCommand(1, "Choose search, reservations or wishlists.")
     .parseAsync();
 }
 
+// The Travellers VM registers only this command and has no account credentials.
+export function searchCli() {
+  return createScript("airbnb").command(
+    "search <destination>",
+    "Find stays without signing in. Omit both dates for suggested dates.",
+    (command) =>
+      command
+        .positional("destination", {
+          type: "string",
+          demandOption: true,
+          describe: "City, neighborhood or region",
+        })
+        .option("checkin", { type: "string", describe: "Arrival (YYYY-MM-DD)" })
+        .option("checkout", { type: "string", describe: "Departure (YYYY-MM-DD)" })
+        .option("adults", { type: "number", default: 1, describe: "Adult guests" })
+        .option("bedrooms", { type: "number", describe: "Minimum bedrooms" })
+        .option("beds", { type: "number", describe: "Minimum beds" })
+        .option("entire-home", { type: "boolean", describe: "Only entire homes" })
+        .option("max-price", {
+          type: "number",
+          describe: "Airbnb nightly price cap in USD (results show stay totals)",
+        })
+        .option("limit", {
+          type: "number",
+          describe: "Maximum matches, fetching more pages if needed (default: first page)",
+        })
+        .option("json", {
+          type: "boolean",
+          describe: "Return structured listings with approximate coordinates",
+        })
+        .option("refresh", REFRESH_OPTION),
+    async (args) => {
+      const destination = args.destination.trim();
+      if (!destination) throw new Error('Enter a destination, e.g. airbnb search "Mexico City".');
+      const { checkin, checkout, adults, bedrooms, beds, maxPrice, limit } = args;
+      const url = new URL("/s/homes", ORIGIN);
+      url.searchParams.set("query", destination);
+      url.searchParams.set("currency", "USD");
+      if (checkin !== undefined || checkout !== undefined) {
+        if (!validDate(checkin) || !validDate(checkout) || checkout <= checkin)
+          throw new Error("Provide both --checkin and a later --checkout as YYYY-MM-DD.");
+        url.searchParams.set("checkin", checkin);
+        url.searchParams.set("checkout", checkout);
+      }
+      for (const [flag, key, value] of [
+        ["adults", "adults", adults],
+        ["bedrooms", "min_bedrooms", bedrooms],
+        ["beds", "min_beds", beds],
+        ["max-price", "price_max", maxPrice],
+        ["limit", "", limit],
+      ] as const) {
+        if (value === undefined) continue;
+        if (!Number.isSafeInteger(value) || value < 1)
+          throw new Error(`Use a positive whole number for --${flag}.`);
+        if (key) url.searchParams.set(key, String(value));
+      }
+      if (args.entireHome) url.searchParams.set("room_types[]", "Entire home/apt");
+      startRawCache(args);
+      const matches = await searchStays(url, limit);
+      if (args.json) return console.log(JSON.stringify(matches));
+      console.log(
+        `[Airbnb · ${md(destination)}](${url}) · ${adults} adult${adults === 1 ? "" : "s"} · ${checkin ? `${checkin} → ${checkout}` : "suggested dates"} · USD\n`,
+      );
+      if (!matches.length) console.log("No matching stays. Try different dates or fewer filters.");
+      for (const stay of matches) {
+        const summary = [
+          stay.location,
+          !checkin && stay.checkin && `${stay.checkin} → ${stay.checkout}`,
+          stay.price,
+          stay.rating,
+          stay.details,
+          stay.cancellation,
+        ];
+        console.log(
+          `- [${md(stay.name)}](${stay.url}) · ${summary.filter(Boolean).map(md).join(" · ")}`,
+        );
+      }
+    },
+  );
+}
+
+function validDate(date?: string): date is string {
+  return !!date && /^\d{4}-\d\d-\d\d$/.test(date) && new Date(date).toJSON()?.slice(0, 10) === date;
+}
+
+async function searchStays(url: URL, limit?: number) {
+  const page = new URL(url);
+  const matches = new Map<string, ReturnType<typeof searchListing>>();
+  for (let index = 0; ; index++) {
+    // Prices and availability never settle. Keep the latest response for each page.
+    const state = await cachedJson(latestChunk(`airbnb/search/page-${index + 1}`), async () => {
+      const response = await fetch(page, { signal: AbortSignal.timeout(30_000) }).catch((error) => {
+        throw new Error(
+          `Airbnb search failed (${error.message}). Check your connection and try again.`,
+        );
+      });
+      if (!response.ok)
+        throw new Error(
+          `Airbnb search returned HTTP ${response.status}. Try again later or open ${url}.`,
+        );
+      return scriptJson(await response.text(), "data-deferred-state-0");
+    });
+    const { listings, cursors } = parseSearchPage(state, url);
+    const before = matches.size;
+    for (const stay of listings) {
+      matches.set(stay.id, stay);
+      if (matches.size === limit) break;
+    }
+    const next = cursors?.[index + 1];
+    if (!limit || matches.size >= limit || matches.size === before || !next) break;
+    page.searchParams.set("cursor", next);
+  }
+  return [...matches.values()];
+}
+
+export function parseSearchPage(state: RecordValue, url: URL) {
+  const results = state.niobeClientData?.find(
+    ([, entry]: [string, RecordValue]) => entry.data?.presentation?.staysSearch,
+  )?.[1].data.presentation.staysSearch.results;
+  if (!Array.isArray(results?.searchResults))
+    throw new Error(
+      `Airbnb did not return stay results. Check ${url} for verification or a changed page format.`,
+    );
+
+  // Airbnb may drop invalid dates entirely or mix in cards for nearby dates.
+  const query = url.searchParams;
+  const requested = ["checkin", "checkout"].filter((key) => query.has(key));
+  for (const key of requested) {
+    const applied = results.filters?.filterState?.find((filter: RecordValue) => filter.key === key);
+    if (applied?.value?.dateValue !== query.get(key))
+      throw new Error(
+        "Airbnb did not apply the requested dates. Check --checkin and --checkout or omit both for flexible dates.",
+      );
+  }
+  const listings = (results.searchResults as RecordValue[])
+    .map((card) => searchListing(card, query))
+    .filter(
+      (stay) =>
+        !requested.length ||
+        (stay.checkin === query.get("checkin") && stay.checkout === query.get("checkout")),
+    );
+  return { listings, cursors: results.paginationInfo?.pageCursors as string[] | undefined };
+}
+
+function searchListing(card: RecordValue, query: URLSearchParams) {
+  const listing = card.demandStayListing;
+  const id = rawId(listing?.id ?? "");
+  const link = new URL(`/rooms/${id}`, ORIGIN);
+  // Undated searches quote different sample dates per listing.
+  const checkin = card.listingParamOverrides?.checkin ?? query.get("checkin");
+  const checkout = card.listingParamOverrides?.checkout ?? query.get("checkout");
+  if (checkin && checkout) {
+    link.searchParams.set("check_in", checkin);
+    link.searchParams.set("check_out", checkout);
+  }
+  link.searchParams.set("adults", query.get("adults")!);
+  link.searchParams.set("currency", "USD");
+  return {
+    id,
+    name:
+      card.nameLocalized?.localizedStringWithTranslationPreference ?? card.subtitle ?? card.title,
+    location: card.title,
+    checkin,
+    checkout,
+    price: card.structuredDisplayPrice?.primaryLine?.accessibilityLabel,
+    rating: card.avgRatingLocalized,
+    details: card.structuredContent?.primaryLine?.map((line: RecordValue) => line.body).join(", "),
+    cancellation: card.paymentMessages?.find(
+      (message: RecordValue) => message.type === "FREE_CANCELLATION_HIGHLIGHT",
+    )?.text,
+    latitude: listing.location?.coordinate?.latitude,
+    longitude: listing.location?.coordinate?.longitude,
+    url: link.href,
+  };
+}
+
 async function createClient(refresh: boolean): Promise<AirbnbClient> {
+  const { default: env } = await import("./src/env");
   let cookie = env.AIRBNB_SESSION_COOKIE;
   let apiKey = env.AIRBNB_API_KEY;
   if (refresh) {
