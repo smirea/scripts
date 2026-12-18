@@ -1,0 +1,22 @@
+{
+  "name": "@repo/web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun --env-file=.env.local --bun vite build",
+    "check": "bun --env-file=.env.local svelte-kit sync && bun --env-file=.env.local svelte-check-native --tsconfig ./tsconfig.json",
+    "dev": "bun --env-file=.env.local --bun vite",
+    "preview": "bun --env-file=.env.local --bun vite preview"
+  },
+  "devDependencies": {
+    "@sveltejs/adapter-static": "^4.0.1",
+    "@sveltejs/kit": "^3.5.3",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@typescript/native": "npm:typescript@^7.1.2",
+    "svelte": "^5.61.1",
+    "svelte-check-native": "^1.18.3",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.4",
+    "zod": "^4.6.7"
+  }
+}

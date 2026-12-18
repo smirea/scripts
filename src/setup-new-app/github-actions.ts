@@ -14,9 +14,9 @@ const cloudflareZone = "stf.lol";
 const licenseHolder = "Stefan Mirea";
 
 const supportedTypes: Record<GithubAction, readonly string[]> = {
-  "npm-publish": ["node", "client-server", "monorepo-swift"],
+  "npm-publish": ["node", "svelte-library", "client-server", "monorepo-swift"],
   testflight: ["swift", "monorepo-swift"],
-  "cloudflare-deploy": ["client-server", "monorepo-swift"],
+  "cloudflare-deploy": ["svelte-library", "client-server", "monorepo-swift"],
 };
 
 // Shared with the owner's other apps through env-manager's global defaults, never typed in per project.
@@ -34,6 +34,16 @@ const repositorySecrets: Partial<Record<GithubAction, { names: string[]; comment
 
 export function bundleIdFor(slug: string) {
   return `com.stefan.${slug}`;
+}
+
+export function libraryPackage(options: { slug: string; npmName?: string; type: string }) {
+  const name = options.npmName ?? `${npmScope}/${options.slug}`;
+  if (!/^(@[a-z0-9][a-z0-9-._]*\/)?[a-z0-9][a-z0-9-._]*$/.test(name))
+    throw new Error(`"${name}" is not a valid npm package name. Pass --npm-name.`);
+  if (options.type === "svelte-library" && name === "@repo/web")
+    throw new Error("The demo uses @repo/web. Pass --npm-name with a different name.");
+  const folder = options.type === "svelte-library" ? name.split("/").at(-1) : options.slug;
+  return { name, directory: options.type === "node" ? "." : `packages/${folder}` };
 }
 
 function probe(args: string[], cwd?: string) {
@@ -108,11 +118,8 @@ export function planGithubActions(options: {
   };
 
   if (actions.includes("npm-publish")) {
-    const name = options.npmName ?? `${npmScope}/${options.slug}`;
-    if (!/^(@[a-z0-9][a-z0-9-._]*\/)?[a-z0-9][a-z0-9-._]*$/.test(name))
-      throw new Error(`"${name}" is not a valid npm package name. Pass --npm-name.`);
-    const directory = options.type === "node" ? "." : `packages/${options.slug}`;
-    if (directory === "packages/shared")
+    const { name, directory } = libraryPackage(options);
+    if (directory === "packages/shared" && options.type !== "svelte-library")
       throw new Error("packages/shared is private. Pass --slug to choose another SDK directory.");
     const exists = probe(["npm", "view", name, "name"]).ok;
     if (exists && !options.overwrite)
@@ -206,9 +213,10 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
       .replaceAll("__BUNDLE_ID__", plan.testflight?.bundleId ?? "")
       .replaceAll("__APP_NAME__", plan.displayName);
   const ci = ".github/workflows/ci.yml";
-  const docs = (folder: string) => {
-    appendFile(".github/CI.md", "\n" + fill(template(`${folder}/CI.md`)));
-    appendFile("AGENTS.md", "\n" + fill(template(`${folder}/AGENTS.md`)));
+  const svelteLibrary = plan.type === "svelte-library";
+  const docs = (folder: string, prefix = "") => {
+    appendFile(".github/CI.md", "\n" + fill(template(`${folder}/${prefix}CI.md`)));
+    appendFile("AGENTS.md", "\n" + fill(template(`${folder}/${prefix}AGENTS.md`)));
   };
 
   if (plan.npm) {
@@ -255,10 +263,11 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
         SOFTWARE.
       ` + "\n",
     );
-    disk.writeFile(
-      `${directory}/src/index.ts`,
-      `export function greet(name: string): string {\n  return \`Hello, \${name}!\`;\n}\n`,
-    );
+    if (!svelteLibrary)
+      disk.writeFile(
+        `${directory}/src/index.ts`,
+        `export function greet(name: string): string {\n  return \`Hello, \${name}!\`;\n}\n`,
+      );
     const manifest = {
       name,
       version: "0.0.0",
@@ -275,7 +284,9 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
       exports: { ".": "./src/index.ts", "./package.json": "./package.json" },
       publishConfig: { access: "public" },
     };
-    if (workspace) disk.writeJsonFile(`${directory}/package.json`, manifest);
+    if (svelteLibrary)
+      disk.updateJsonFile(`${directory}/package.json`, (data) => ({ ...manifest, ...data }));
+    else if (workspace) disk.writeJsonFile(`${directory}/package.json`, manifest);
     else
       disk.updateJsonFile("package.json", ({ private: _private, name: _name, ...data }) => ({
         ...manifest,
@@ -299,14 +310,17 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
   }
 
   if (plan.cloudflare) {
-    disk.copyFile({
-      from: assetFilePath("cloudflare-deploy/worker.ts"),
-      to: "apps/server/src/worker.ts",
-    });
+    if (!svelteLibrary)
+      disk.copyFile({
+        from: assetFilePath("cloudflare-deploy/worker.ts"),
+        to: "apps/server/src/worker.ts",
+      });
     const compatibilityDate = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
     disk.writeFile(
       "wrangler.jsonc",
-      template("cloudflare-deploy/wrangler.jsonc")
+      template(
+        svelteLibrary ? "cloudflare-deploy/static.jsonc" : "cloudflare-deploy/wrangler.jsonc",
+      )
         .replaceAll("__WORKER_NAME__", plan.cloudflare.worker)
         .replaceAll("__COMPATIBILITY_DATE__", compatibilityDate)
         .replaceAll("__DOMAIN__", plan.cloudflare.domain),
@@ -339,7 +353,7 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
           2,
         ),
     );
-    docs("cloudflare-deploy");
+    docs("cloudflare-deploy", svelteLibrary ? "static-" : "");
   }
 
   if (plan.testflight) {

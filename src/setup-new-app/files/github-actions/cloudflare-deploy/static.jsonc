@@ -1,0 +1,9 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "__WORKER_NAME__",
+  "compatibility_date": "__COMPATIBILITY_DATE__",
+  "routes": [{ "pattern": "__DOMAIN__", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": { "directory": "apps/web/build" },
+}

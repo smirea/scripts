@@ -17,6 +17,7 @@ import {
   envAdditions,
   type GithubAction,
   githubActions,
+  libraryPackage,
   planGithubActions,
   prepareNpm,
   scaffoldGithubActions,
@@ -30,6 +31,7 @@ const defaultLocalhostPrefixArg = "__default_localhost_prefix__";
 const defaultClientPort = 3000;
 const appTypes = [
   "node",
+  "svelte-library",
   "client-server",
   "monorepo-swift",
   "swift",
@@ -189,7 +191,14 @@ function scaffoldGithub(
       .replaceAll("__BRANCH__", JSON.stringify(branch))
       .replaceAll("__TYPE__", args.type)
       .replaceAll("__SWIFT_DIRECTORY__", args.type === "monorepo-swift" ? "apps/ios" : ".")
-      .replaceAll("# __ENV__\n", hasClientServer ? workflowEnv(clientServerNetwork!) + "\n\n" : "")
+      .replaceAll(
+        "# __ENV__\n",
+        hasClientServer
+          ? workflowEnv(clientServerNetwork!) + "\n\n"
+          : args.type === "svelte-library"
+            ? `env:\n  WEB_PORT: ${clientServerNetwork!.clientPort}\n\n`
+            : "",
+      )
       .replaceAll(
         "      # __SWIFT_ENV__",
         args.type === "monorepo-swift" ? indent(template("swift-env.yml"), 6) : "",
@@ -499,6 +508,7 @@ function scaffoldApp(args: ScaffoldArgs) {
   const root = path.resolve(args.path, args.owner ?? "", args.name);
   const repository = args.owner ? `${args.owner}/${args.name}` : args.name;
   const hasClientServer = args.type === "client-server" || args.type === "monorepo-swift";
+  const hasWeb = hasClientServer || args.type === "svelte-library";
   const hasBunScaffold = args.type !== "swift" && args.type !== "empty";
   const hasCi = args.type !== "empty";
   resolveSwiftTargets(args);
@@ -528,7 +538,8 @@ function scaffoldApp(args: ScaffoldArgs) {
           }).toString(),
         )
       : undefined;
-  const clientServerNetwork = hasClientServer ? getClientServerNetworkConfig(args) : undefined;
+  const clientServerNetwork = hasWeb ? getClientServerNetworkConfig(args) : undefined;
+  if (args.type === "svelte-library") libraryPackage(args);
   const branch = existingRepo?.defaultBranchRef?.name ?? "master";
   const plan = planGithubActions({
     actions: args.githubActions,
@@ -544,7 +555,7 @@ function scaffoldApp(args: ScaffoldArgs) {
     npmName: args.npmName,
     domain: args.domain,
   });
-  const hasEnv = hasClientServer || !!plan?.secrets.length;
+  const hasEnv = hasWeb || !!plan?.secrets.length;
 
   if (args.dryRun) {
     console.log(
@@ -555,7 +566,9 @@ function scaffoldApp(args: ScaffoldArgs) {
       const host = clientServerNetwork.clientHost
         ? `https://${clientServerNetwork.clientHost} -> ${clientServerNetwork.clientPort}${clientServerNetwork.needsAliasSetup ? ` (would run mpm alias set ${clientServerNetwork.aliasName} ${clientServerNetwork.clientPort})` : " (reuse existing mpm alias)"}`
         : `http://localhost:${clientServerNetwork.clientPort}`;
-      console.log(`[dry-run] Network: UI ${host}, API port ${clientServerNetwork.apiPort}`);
+      console.log(
+        `[dry-run] Network: UI ${host}${hasClientServer ? ", API port " + clientServerNetwork.apiPort : ""}`,
+      );
     }
     if (args.repo === "none") {
       console.log("[dry-run] GitHub: none (local git repo only)");
@@ -595,7 +608,13 @@ function scaffoldApp(args: ScaffoldArgs) {
       disk.copyFile({ from: assetFilePath(file), to: destination });
     }
     disk.copyFile({
-      from: assetFilePath(hasClientServer ? "client-server/tsconfig.json" : "tsconfig.json"),
+      from: assetFilePath(
+        hasClientServer
+          ? "client-server/tsconfig.json"
+          : args.type === "svelte-library"
+            ? "svelte-library/tsconfig.json"
+            : "tsconfig.json",
+      ),
       to: "tsconfig.json",
     });
     const swiftJob = textBlock`
@@ -651,6 +670,69 @@ function scaffoldApp(args: ScaffoldArgs) {
       if (plan?.npm) dependencies.length = 0;
       else dependencies.push("lodash", "kill-port-process");
       if (plan?.npm) devDependencies.push("@changesets/cli");
+      break;
+    }
+    case "svelte-library": {
+      const { name, directory } = libraryPackage(args);
+      const network = clientServerNetwork!;
+      const additions = envAdditions(plan, true);
+      disk.copyFile({ from: assetFilePath("svelte-library/AGENTS.md"), to: "AGENTS.md" });
+      disk.copyDir({ from: assetFilePath("svelte-library/library"), to: directory });
+      disk.copyDir({ from: assetFilePath("svelte-library/web"), to: "apps/web" });
+      for (const file of ["tsconfig.json", "src/app.html", "src/app.d.ts", "src/vite-env.d.ts"]) {
+        disk.copyFile({
+          from: assetFilePath("client-server/apps/web/" + file),
+          to: "apps/web/" + file,
+        });
+      }
+      const page = "apps/web/src/routes/+page.svelte";
+      disk.writeFile(
+        page,
+        fs.readFileSync(disk.getAbsolutePath(page), "utf8").replaceAll("__PACKAGE__", name),
+      );
+      disk.updateJsonFile(`${directory}/package.json`, (data) => ({ name, ...data }));
+      disk.updateJsonFile("apps/web/package.json", (data) => ({
+        ...data,
+        dependencies: { [name]: "workspace:*" },
+      }));
+      disk.writeFile(
+        ".env",
+        textBlock`
+        # env-manager: ${args.slug}
+        ${additions.header || "# env-manager local:true"}
+        # env-manager target: apps/web format=ts path=.env.local generate=env.ts
+
+        # env-manager targets: apps/web
+        WEB_PORT=${network.clientPort} # {int:min(1),max(65535)}
+        WEB_HOST=${network.clientHost ?? ""} # {optional string}
+        ${additions.body ? "\n" + additions.body : ""}
+      `,
+      );
+      ignoreEnvReaders(["apps/web/env.ts"]);
+      disk.updateJsonFile("package.json", (data) => ({
+        ...data,
+        type: "module",
+        workspaces: ["apps/*", "packages/*"],
+        scripts: {
+          ...data.scripts,
+          dev: `bun run lib:build && concurrently --raw -k -s first "bun --filter ${name} dev" "bun --filter @repo/web dev --host 127.0.0.1"`,
+          build: "bun run web:build",
+          "env:generate": "env-manager gen --local",
+          test: "bun test --pass-with-no-tests --path-ignore-patterns='**/dist/**'",
+          "lib:build": `bun --filter ${name} build`,
+          "web:build": "bun run lib:build && bun --filter @repo/web build",
+          "web:preview": "bun --filter @repo/web preview",
+          typecheck: `bun run lib:build && bun --filter ${name} check && bun --filter @repo/web check && bun check`,
+        },
+        devDependencies: {
+          "@types/bun": "^1.4.5",
+          "@types/node": "^26.6.12",
+          concurrently: "^10.0.7",
+          lefthook: "^2.2.2",
+          oxlint: "^1.95.0",
+          typescript: "^6.0.3",
+        },
+      }));
       break;
     }
     case "client-server":
@@ -803,7 +885,7 @@ function scaffoldApp(args: ScaffoldArgs) {
     const agentsContent = fs.readFileSync(disk.getAbsolutePath("AGENTS.md"), "utf8");
     disk.writeFile(
       "AGENTS.md",
-      `${agentsContent}\n- Local web host: https://${clientHost} -> ${clientPort} (managed by \`mpm\`; browser API calls use the /api proxy).\n`,
+      `${agentsContent}\n- Local web host: https://${clientHost} -> ${clientPort} (managed by \`mpm\`${hasClientServer ? "; browser API calls use the /api proxy" : ""}).\n`,
     );
     if (clientServerNetwork.needsAliasSetup)
       cmd(
@@ -841,7 +923,7 @@ function scaffoldApp(args: ScaffoldArgs) {
 
   // Before installing: the postinstall's `lefthook install` needs the repository.
   cmd(`git init -b ${shellQuote(branch)}`);
-  if (hasClientServer) {
+  if (hasWeb) {
     cmd("bun install");
     if (plan?.cloudflare) cmd("bun add -D wrangler");
     if (plan?.npm) cmd("bun add -D @changesets/cli");
@@ -938,11 +1020,11 @@ if (import.meta.main) {
           .option("localhost", {
             type: "string",
             describe:
-              'mpm alias prefix for client-server apps, defaults to slug; generated host uses .localhost (and .<machine>.<domain>); use "none" to disable',
+              'mpm alias prefix for web apps, defaults to slug; generated host uses .localhost (and .<machine>.<domain>); use "none" to disable',
           })
           .option("port", {
             type: "string",
-            describe: "client port for client-server apps, API uses the next port",
+            describe: "web port; templates with an API use the next port for it",
           })
           .option("github-actions", {
             type: "string",
@@ -950,7 +1032,7 @@ if (import.meta.main) {
             choices: githubActions,
             default: [] as GithubAction[],
             describe:
-              "release workflows to set up, with their credentials and accounts: npm-publish (node root, client-server or monorepo-swift packages/<slug>), testflight (swift, monorepo-swift), cloudflare-deploy (client-server, monorepo-swift)",
+              "release workflows with credentials: npm-publish (node or web templates), testflight (swift, monorepo-swift), cloudflare-deploy (web templates)",
           })
           .option("swift-targets", {
             type: "string",
@@ -962,7 +1044,8 @@ if (import.meta.main) {
           })
           .option("npm-name", {
             type: "string",
-            describe: "npm package name for npm-publish (default: @stefan.inc/<slug>)",
+            describe:
+              "package name for svelte-library or npm-publish (default: @stefan.inc/<slug>)",
           })
           .option("domain", {
             type: "string",
