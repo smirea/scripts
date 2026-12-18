@@ -15,10 +15,10 @@ The Worker stores the raw `.eml`, headers, parsed text/html bodies, and attachme
 
 With [subaddressing](https://developers.cloudflare.com/email-service/configuration/email-routing-addresses/#subaddressing)
 enabled on `stf.lol`, route both `chat@stf.lol` and `speakeasy@stf.lol` to this Worker.
-Send to `chat+<channel-name>@stf.lol` or `speakeasy+<channel-name>@stf.lol`.
-[SpeakEasy](https://chat.stf.lol) checks the sender’s memberships. If several
+Send to `speakeasy+<channel-name>@stf.lol` or `chat+<channel-name>@stf.lol`.
+[SpeakEasy](https://speakeasy.stf.lol) checks the sender’s memberships. If several
 workspaces match, it posts nothing and returns the explicit addresses for the
-reply. Either alias accepts a workspace slug, as in `chat+acme+updates@stf.lol`.
+reply. Either alias accepts a workspace slug, as in `speakeasy+acme+updates@stf.lol`.
 Tagged mail stays out of this archive.
 
 The envelope sender must match the single From mailbox. Cloudflare's first
