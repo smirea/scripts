@@ -1,11 +1,12 @@
 import { $ } from "bun";
 
+const directory = "__PACKAGE_DIR__";
 // npm 12 keys the result by package name, and earlier versions return an array.
-const [{ files }] = Object.values(await $`npm pack --dry-run --json`.quiet().json()) as [
-  { files: { path: string }[] },
-];
+const [{ files }] = Object.values(
+  await $`npm pack --dry-run --json`.cwd(directory).quiet().json(),
+) as [{ files: { path: string }[] }];
 const paths = files.map((file) => file.path);
-const { exports } = await Bun.file("package.json").json();
+const { exports } = await Bun.file(`${directory}/package.json`).json();
 const entries = Object.values(exports as Record<string, string>)
   .map((path) => path.replace(/^\.\//, ""))
   .filter((path) => path !== "package.json" && !paths.includes(path));

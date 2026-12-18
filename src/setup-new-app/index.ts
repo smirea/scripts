@@ -844,6 +844,7 @@ function scaffoldApp(args: ScaffoldArgs) {
   if (hasClientServer) {
     cmd("bun install");
     if (plan?.cloudflare) cmd("bun add -D wrangler");
+    if (plan?.npm) cmd("bun add -D @changesets/cli");
   } else if (hasBunScaffold) {
     if (dependencies.length)
       cmd("bun add --ignore-scripts " + Array.from(new Set(dependencies)).sort().join(" "));
@@ -949,7 +950,7 @@ if (import.meta.main) {
             choices: githubActions,
             default: [] as GithubAction[],
             describe:
-              "release workflows to set up, with their credentials and accounts: npm-publish (type node), testflight (swift, monorepo-swift), cloudflare-deploy (client-server, monorepo-swift)",
+              "release workflows to set up, with their credentials and accounts: npm-publish (node root, client-server or monorepo-swift packages/<slug>), testflight (swift, monorepo-swift), cloudflare-deploy (client-server, monorepo-swift)",
           })
           .option("swift-targets", {
             type: "string",

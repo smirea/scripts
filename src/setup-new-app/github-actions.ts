@@ -14,7 +14,7 @@ const cloudflareZone = "stf.lol";
 const licenseHolder = "Stefan Mirea";
 
 const supportedTypes: Record<GithubAction, readonly string[]> = {
-  "npm-publish": ["node"],
+  "npm-publish": ["node", "client-server", "monorepo-swift"],
   testflight: ["swift", "monorepo-swift"],
   "cloudflare-deploy": ["client-server", "monorepo-swift"],
 };
@@ -50,7 +50,7 @@ export interface ActionPlan {
   branch: string;
   repository: string;
   secrets: string[];
-  npm?: { name: string; exists: boolean };
+  npm?: { name: string; exists: boolean; directory: string };
   cloudflare?: { domain: string; worker: string };
   testflight?: { bundleId: string; swiftDirectory: string; appExists: boolean };
 }
@@ -111,10 +111,13 @@ export function planGithubActions(options: {
     const name = options.npmName ?? `${npmScope}/${options.slug}`;
     if (!/^(@[a-z0-9][a-z0-9-._]*\/)?[a-z0-9][a-z0-9-._]*$/.test(name))
       throw new Error(`"${name}" is not a valid npm package name. Pass --npm-name.`);
+    const directory = options.type === "node" ? "." : `packages/${options.slug}`;
+    if (directory === "packages/shared")
+      throw new Error("packages/shared is private. Pass --slug to choose another SDK directory.");
     const exists = probe(["npm", "view", name, "name"]).ok;
     if (exists && !options.overwrite)
       throw new Error(`${name} already exists on npm. Pass --npm-name with a free name.`);
-    plan.npm = { name, exists };
+    plan.npm = { name, exists, directory };
   }
   if (actions.includes("cloudflare-deploy")) {
     const worker = options.slug;
@@ -141,6 +144,7 @@ export function describePlan(plan: ActionPlan) {
     );
   if (plan.npm)
     lines.push(
+      `npm: package directory ${plan.npm.directory}`,
       plan.npm.exists
         ? `npm: ${plan.npm.name} exists; trust ${plan.repository}'s release.yml`
         : `npm: publish ${plan.npm.name}@0.0.0 as a placeholder, trust ${plan.repository}'s release.yml, disallow tokens; CI then publishes 0.1.0`,
@@ -197,6 +201,7 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
       .replaceAll("__BRANCH__", branch)
       .replaceAll("__BRANCH_NAME__", plan.branch)
       .replaceAll("__PACKAGE__", plan.npm?.name ?? "")
+      .replaceAll("__PACKAGE_DIR__", plan.npm?.directory ?? ".")
       .replaceAll("__DOMAIN__", plan.cloudflare?.domain ?? "")
       .replaceAll("__BUNDLE_ID__", plan.testflight?.bundleId ?? "")
       .replaceAll("__APP_NAME__", plan.displayName);
@@ -207,19 +212,25 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
   };
 
   if (plan.npm) {
+    const { directory, name } = plan.npm;
+    const workspace = directory !== ".";
     disk.createDir(".github/scripts");
     disk.createDir(".changeset");
     disk.writeFile(".github/workflows/release.yml", fill(template("npm-publish/release.yml")));
     for (const file of ["release.ts", "check-package.ts"])
-      disk.writeFile(`.github/scripts/${file}`, template(`npm-publish/${file}`));
+      disk.writeFile(`.github/scripts/${file}`, fill(template(`npm-publish/${file}`)));
     disk.writeFile(".changeset/config.json", fill(template("npm-publish/changeset-config.json")));
     // CI publishes this through trusted publishing on the first push, which also proves the trust works.
     disk.writeFile(
       ".changeset/initial-release.md",
       `---\n${JSON.stringify(plan.npm.name)}: minor\n---\n\nFirst release.\n`,
     );
+    if (workspace) {
+      disk.createDir(`${directory}/src`);
+      disk.writeFile(`${directory}/README.md`, `# ${name}\n`);
+    }
     disk.writeFile(
-      "LICENSE",
+      `${directory}/LICENSE`,
       textBlock`
         MIT License
 
@@ -245,20 +256,32 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
       ` + "\n",
     );
     disk.writeFile(
-      "src/index.ts",
+      `${directory}/src/index.ts`,
       `export function greet(name: string): string {\n  return \`Hello, \${name}!\`;\n}\n`,
     );
-    disk.updateJsonFile("package.json", ({ private: _private, name: _name, ...data }) => ({
-      name: plan.npm!.name,
+    const manifest = {
+      name,
       version: "0.0.0",
       description: "",
       license: "MIT",
-      repository: { type: "git", url: `git+https://github.com/${plan.repository}.git` },
+      repository: {
+        type: "git",
+        url: `git+https://github.com/${plan.repository}.git`,
+        ...(workspace && { directory }),
+      },
       homepage: `https://github.com/${plan.repository}#readme`,
       files: ["src", "!src/**/*.test.ts"],
       type: "module",
       exports: { ".": "./src/index.ts", "./package.json": "./package.json" },
       publishConfig: { access: "public" },
+    };
+    if (workspace) disk.writeJsonFile(`${directory}/package.json`, manifest);
+    else
+      disk.updateJsonFile("package.json", ({ private: _private, name: _name, ...data }) => ({
+        ...manifest,
+        ...data,
+      }));
+    disk.updateJsonFile("package.json", (data) => ({
       ...data,
       scripts: { ...data.scripts, package: "bun .github/scripts/check-package.ts" },
     }));
@@ -382,7 +405,7 @@ export function prepareNpm(plan: ActionPlan) {
   if (!probe(["npm", "whoami"]).ok) npm("login");
   if (!plan.npm.exists) {
     // Trusted publishing can only be configured for a package that exists, so a placeholder creates it.
-    npm("publish --access public");
+    npm(`publish --access public ${shellQuote("./" + plan.npm.directory)}`);
     if (!waitFor(() => probe(["npm", "view", `${name}@0.0.0`, "version"]).ok, 300))
       throw new Error(
         `npm never listed ${name}@0.0.0. Check https://www.npmjs.com/package/${name}, then rerun the npm steps by hand.`,
