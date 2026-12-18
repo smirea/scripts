@@ -585,7 +585,7 @@ function scaffoldApp(args: ScaffoldArgs) {
       console.log(`[dry-run] GitHub: force-push to ${existingRepo.sshUrl} (${branch})`);
     } else {
       console.log(
-        `[dry-run] GitHub: create ${args.repo} repo ${repository} and invite AI collaborator`,
+        `[dry-run] GitHub: create ${args.repo} repo ${repository}, watch all activity, and invite AI collaborator`,
       );
     }
     const extraTargets = resolveSwiftTargets(args);
@@ -954,6 +954,9 @@ function scaffoldApp(args: ScaffoldArgs) {
       cmd(`git remote add origin ${shellQuote(existingRepo.sshUrl)}`);
     } else {
       cmd(`gh repo create ${shellQuote(repository)} --${args.repo} --source=. --remote=origin`);
+      cmd(
+        "GH_REPO= gh api --silent -X PUT 'repos/{owner}/{repo}/subscription' -F subscribed=true -F ignored=false",
+      );
     }
     const manual = plan ? connectGithubActions(plan, { interactive: !!process.stdin.isTTY }) : [];
     cmd(`git push ${overwriteExistingRepo ? "--force " : ""}-u origin ${shellQuote(branch)}`);
@@ -1017,7 +1020,7 @@ if (import.meta.main) {
             type: "string",
             choices: repoTypes,
             default: "public" as RepoType,
-            describe: "github repo type",
+            describe: "GitHub repo type (the signed-in account watches all activity on new repos)",
           })
           .option("overwrite-existing-repo", {
             type: "boolean",
