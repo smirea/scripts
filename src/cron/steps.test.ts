@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { sudoListingAllows } from "./steps";
+import { orderSteps, runSteps, sudoListingAllows, type Step } from "./steps";
 
 const listing = (...entries: string[]) => `Matching Defaults entries for stefan on mac:
     env_reset, env_keep+=BLOCKSIZE
@@ -47,4 +47,62 @@ test("sudo counts a command as passwordless only when a NOPASSWD root entry name
     false,
   );
   expect(sudoListingAllows(listing("(ALL : ALL) NOPASSWD: ALL"), "anything")).toBe(true);
+});
+
+test("dependent steps skip transitively when a prerequisite fails while independent and soft-ordered steps still run", () => {
+  const ran: string[] = [];
+  const steps: Step[] = [
+    {
+      name: "grandchild",
+      dependsOn: ["child"],
+      action: () => {
+        ran.push("grandchild");
+      },
+    },
+    {
+      name: "child",
+      dependsOn: ["root"],
+      action: () => {
+        ran.push("child");
+      },
+    },
+    {
+      name: "soft",
+      after: ["root"],
+      action: () => {
+        ran.push("soft");
+      },
+    },
+    {
+      name: "root",
+      action: () => {
+        ran.push("root");
+        throw new Error("boom");
+      },
+    },
+    {
+      name: "independent",
+      action: () => {
+        ran.push("independent");
+      },
+    },
+  ];
+
+  const failed = runSteps("test", steps, false);
+  expect(failed).toEqual(["root"]);
+  expect(ran).toEqual(["root", "soft", "independent"]);
+});
+
+test("orderSteps rejects cyclic and unknown step dependencies before running anything", () => {
+  const noop = () => {};
+  expect(() =>
+    orderSteps([
+      { name: "a", dependsOn: ["b"], action: noop },
+      { name: "b", dependsOn: ["a"], action: noop },
+    ]),
+  ).toThrow(/Cyclic cron step dependency/);
+
+  expect(() => orderSteps([{ name: "a", dependsOn: ["missing"], action: noop }])).toThrow(
+    /unknown step "missing"/,
+  );
 });

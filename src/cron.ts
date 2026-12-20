@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import { CLEANUP_STEPS } from "./cron/cleanup";
+import { INDEPENDENT_STEPS } from "./cron/independent";
 import {
   freeBytes,
   human,
@@ -18,6 +19,10 @@ import {
 import { spotlightExclusions } from "./cron/spotlight";
 import { UPDATE_STEPS } from "./cron/update";
 import { run } from "./utils/shell";
+
+const ALL_STEP_NAMES = new Set(
+  [...INDEPENDENT_STEPS, ...CLEANUP_STEPS, ...UPDATE_STEPS].map((step) => step.name),
+);
 
 const home = homedir();
 const LABEL = "com.stefan.cron";
@@ -48,11 +53,11 @@ const atOption = {
 
 await createScript("cron")
   .usage(
-    "$0 <command>\n\nThis Mac's nightly maintenance. `cleanup` prunes integrated local branches of settled T3 worktrees and unused simulators, deletes repo and idle-worktree DerivedData/.build caches untouched for a day, prunes the home-mac repo containers, caps logs, deletes /tmp entries and Xcode DerivedData untouched for a day, deletes Playwright browsers no install uses, empties the Trash, prunes stale T3 logs/artifacts and compacts statev2.sqlite while T3 Code is closed, weekly prunes the pnpm and bun caches, snapshots T3 Code's conversation DB to ~/.t3/backups for Time Machine, excludes recreatable data (caches, models, VM disks, node_modules and git-ignored build output) from Time Machine, and reclaims idle worktree caches if free disk stays under 25 GB. `update` upgrades Homebrew (then empties its download cache), Tailscale, bun and its globals, npm and pnpm, the agent CLIs, the Codex app, uv tools, App Store apps, the ai-files skills and plugins, and rotates the saved WHOOP app refresh token so it stays alive across idle periods. `run` does both, then lists what needs a person (a permission or password cron lacks) with the exact fix; `install` schedules it daily at 03:14, and 10 minutes after login when the last run is over 24 hours old.",
+    "$0 <command>\n\nThis Mac's nightly maintenance. `independent` runs fast, self-throttling tasks with no dependency on cleanup or upgrades (currently rotating the WHOOP app refresh token) — they run first on every `run`, including immediately on boot/wake before heavy maintenance waits. `cleanup` prunes integrated local branches of settled T3 worktrees and unused simulators, deletes repo and idle-worktree DerivedData/.build caches untouched for a day, prunes the home-mac repo containers, caps logs, deletes /tmp entries and Xcode DerivedData untouched for a day, deletes Playwright browsers no install uses, empties the Trash, prunes stale T3 logs/artifacts and compacts statev2.sqlite while T3 Code is closed, weekly prunes the pnpm and bun caches, snapshots T3 Code's conversation DB to ~/.t3/backups for Time Machine, excludes recreatable data (caches, models, VM disks, node_modules and git-ignored build output) from Time Machine, and reclaims idle worktree caches if free disk stays under 25 GB. `update` upgrades Homebrew (then empties its download cache), Tailscale, bun and its globals, npm and pnpm, the agent CLIs, the Codex app, uv tools, App Store apps, and the ai-files skills and plugins. Steps declare hard (`dependsOn`) or soft (`after`) dependencies; independent steps always run even when other steps fail. `run` runs independent tasks, then cleanup and update, then lists what needs a person with the exact fix; `install` schedules it daily at 03:14, and on login (independent tasks immediately; maintenance 10 minutes after login when the last run is over 24 hours old).",
   )
   .command(
     "run",
-    "Clean up, then update",
+    "Run independent tasks, then clean up and update",
     (y) =>
       y
         .option("dry-run", dryRunOption)
@@ -60,22 +65,43 @@ await createScript("cron")
           type: "boolean",
           default: false,
           describe:
-            "how launchd calls it: run now inside the --at window, otherwise wait 10 minutes and run only when the last run is over 24 hours old",
+            "how launchd calls it: run independent tasks immediately, then run cleanup/update now inside the --at window or after 10 minutes when the last run is over 24 hours old",
         })
         .option("at", atOption)
-        .option("step", stepOption([...CLEANUP_STEPS, ...UPDATE_STEPS])),
+        .option("step", stepOption([...INDEPENDENT_STEPS, ...CLEANUP_STEPS, ...UPDATE_STEPS])),
     async (argv) => {
-      if (argv.scheduled && !(await dueNow(parseTime(argv.at)))) return;
       const only = argv.step;
+      const independentFailed = runSteps(
+        "independent",
+        select(INDEPENDENT_STEPS, only),
+        argv.dryRun,
+        ALL_STEP_NAMES,
+      );
+      if (argv.scheduled && !(await dueNow(parseTime(argv.at)))) {
+        finish(independentFailed, argv.dryRun, false);
+        return;
+      }
       finish(
         [
+          ...independentFailed,
           ...cleanup(argv.dryRun, only),
-          ...runSteps("update", select(UPDATE_STEPS, only), argv.dryRun),
+          ...runSteps("update", select(UPDATE_STEPS, only), argv.dryRun, ALL_STEP_NAMES),
         ],
         argv.dryRun,
         !only,
       );
     },
+  )
+  .command(
+    "independent",
+    "Only run independent tasks (no dependency on cleanup or updates)",
+    (y) => y.option("dry-run", dryRunOption).option("step", stepOption(INDEPENDENT_STEPS)),
+    (argv) =>
+      finish(
+        runSteps("independent", select(INDEPENDENT_STEPS, argv.step), argv.dryRun, ALL_STEP_NAMES),
+        argv.dryRun,
+        false,
+      ),
   )
   .command(
     "cleanup",
@@ -88,7 +114,11 @@ await createScript("cron")
     "Only update",
     (y) => y.option("dry-run", dryRunOption).option("step", stepOption(UPDATE_STEPS)),
     (argv) =>
-      finish(runSteps("update", select(UPDATE_STEPS, argv.step), argv.dryRun), argv.dryRun, false),
+      finish(
+        runSteps("update", select(UPDATE_STEPS, argv.step), argv.dryRun, ALL_STEP_NAMES),
+        argv.dryRun,
+        false,
+      ),
   )
   .command(
     "install",
@@ -119,7 +149,7 @@ function cleanup(dryRun: boolean, only?: string[]): string[] {
   const steps = select(CLEANUP_STEPS, only);
   if (!steps.length) return [];
   const before = freeBytes();
-  const failed = runSteps("cleanup", steps, dryRun);
+  const failed = runSteps("cleanup", steps, dryRun, ALL_STEP_NAMES);
   const after = freeBytes();
   console.log(`\n${human(after)} free (${human(after - before)} reclaimed)`);
   return failed;

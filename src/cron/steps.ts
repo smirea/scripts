@@ -10,8 +10,18 @@ export { allocated, freeBytes, human };
 export const STATE_DIR = path.join(homedir(), ".local/state/cron");
 export const LOG_FILE = path.join(homedir(), "Library/Logs/cron.log");
 
-/** An action logs as it goes or returns its report; either way a later failure in the step keeps what came before. */
-export type Step = { name: string; action: (dryRun: boolean) => string[] | void };
+/**
+ * An action logs as it goes or returns its report; either way a later failure in the step keeps what came before.
+ * - `dependsOn`: hard dependencies that must succeed before this step runs; if any failed or was skipped, this step is skipped.
+ * - `after`: soft ordering constraints; those steps run first when selected, even if they fail.
+ * Steps with neither are independent and always run regardless of other failures.
+ */
+export type Step = {
+  name: string;
+  dependsOn?: readonly string[];
+  after?: readonly string[];
+  action: (dryRun: boolean) => string[] | void;
+};
 
 const handoffs: { step: string; fix: string }[] = [];
 let currentStep = "";
@@ -71,16 +81,81 @@ export function canSudo(command: string[] | "anything"): boolean {
   return listing.exitCode === 0 && sudoListingAllows(listing.stdout.toString(), command);
 }
 
-/** Runs every step even when one fails, so one broken tool never blocks the rest; returns the names that failed. */
-export function runSteps(title: string, steps: Step[], dryRun: boolean) {
+/**
+ * Orders steps so every `dependsOn` and `after` predecessor in `steps` runs first, preserving declaration order when
+ * unconstrained. Validates that every referenced step name exists in `knownNames` (defaulting to `steps`) and rejects
+ * dependency cycles.
+ */
+export function orderSteps(steps: readonly Step[], knownNames?: ReadonlySet<string>): Step[] {
+  const byName = new Map<string, Step>();
+  for (const step of steps) {
+    if (byName.has(step.name)) throw new Error(`Duplicate cron step name: "${step.name}".`);
+    byName.set(step.name, step);
+  }
+  const known = knownNames ?? new Set(byName.keys());
+  for (const step of steps) {
+    for (const ref of [...(step.dependsOn ?? []), ...(step.after ?? [])]) {
+      if (!known.has(ref)) {
+        throw new Error(`Cron step "${step.name}" references unknown step "${ref}".`);
+      }
+      if (ref === step.name) {
+        throw new Error(`Cron step "${step.name}" cannot depend on itself.`);
+      }
+    }
+  }
+
+  const ordered: Step[] = [];
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (step: Step, trail: string[]) => {
+    const current = state.get(step.name);
+    if (current === "done") return;
+    if (current === "visiting") {
+      throw new Error(`Cyclic cron step dependency: ${[...trail, step.name].join(" -> ")}.`);
+    }
+    state.set(step.name, "visiting");
+    for (const ref of [...(step.dependsOn ?? []), ...(step.after ?? [])]) {
+      const pred = byName.get(ref);
+      if (pred) visit(pred, [...trail, step.name]);
+    }
+    state.set(step.name, "done");
+    ordered.push(step);
+  };
+  for (const step of steps) visit(step, []);
+  return ordered;
+}
+
+/**
+ * Runs steps in dependency order. Independent steps (and steps with only `after` ordering) always run even when other
+ * steps fail; a step with `dependsOn` is skipped if any of its selected prerequisites failed or was skipped.
+ */
+export function runSteps(
+  title: string,
+  steps: readonly Step[],
+  dryRun: boolean,
+  knownNames?: ReadonlySet<string>,
+) {
+  if (!steps.length) return [];
+  const ordered = orderSteps(steps, knownNames);
   console.log(`\n# ${new Date().toISOString()} ${title}${dryRun ? " (dry run)" : ""}`);
   const failed: string[] = [];
-  for (const step of steps) {
+  const outcomes = new Map<string, "ok" | "failed" | "skipped">();
+  for (const step of ordered) {
     console.log(`\n## ${step.name}`);
+    const blockedBy = (step.dependsOn ?? []).filter((dep) => {
+      const status = outcomes.get(dep);
+      return status === "failed" || status === "skipped";
+    });
+    if (blockedBy.length) {
+      outcomes.set(step.name, "skipped");
+      console.log(`skipped: dependency failed (${blockedBy.join(", ")})`);
+      continue;
+    }
     currentStep = step.name;
     try {
       for (const line of step.action(dryRun) ?? []) console.log(line);
+      outcomes.set(step.name, "ok");
     } catch (error) {
+      outcomes.set(step.name, "failed");
       failed.push(step.name);
       console.error(`FAILED: ${(error as Error).message}`);
     }
