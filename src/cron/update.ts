@@ -1,8 +1,10 @@
 import { accessSync, constants, existsSync, lstatSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import path from "node:path";
 
 import { run } from "../utils/shell";
+import { WHOOP_APP_TOKEN_FILE } from "../whoopApp";
 import { canSudo, exec, needsPerson, type Step, sudoRule } from "./steps";
 
 const home = homedir();
@@ -81,6 +83,7 @@ export const UPDATE_STEPS: Step[] = [
     name: "skills and plugins",
     action: (dryRun) => exec([SKILLS_SETUP, ...(dryRun ? ["--dry-run"] : [])], false),
   },
+  { name: "whoop app token", action: whoopAppToken },
 ];
 
 function homebrew(dryRun: boolean): string[] {
@@ -268,4 +271,21 @@ function codexApp(dryRun: boolean): string[] {
   run(["osascript", "-e", 'tell application id "com.openai.codex" to quit'], { allowFail: true });
   const after = version();
   return [after === before ? `Codex ${before} is current` : `Codex ${before} → ${after}`];
+}
+
+function whoopAppToken(dryRun: boolean): string[] {
+  if (!existsSync(WHOOP_APP_TOKEN_FILE)) return ["no WHOOP app session saved"];
+  const args = ["whoop-pull", "--app-keepalive", ...(dryRun ? ["--dry-run"] : [])];
+  const result = spawnSync(args[0]!, args.slice(1), {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 60_000,
+  });
+  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+  if (result.status === 0) return output ? [output] : ["WHOOP app token checked"];
+  if (/rejected|expired|no refresh token|no whoop app token/i.test(output)) {
+    needsPerson(`WHOOP app session needs sign-in; run \`whoop-pull --app-login\``);
+    return [];
+  }
+  throw new Error(output || `\`${args.join(" ")}\` exited ${result.status ?? result.signal}`);
 }

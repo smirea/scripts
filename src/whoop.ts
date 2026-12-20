@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-import { format, isValid, parseISO, startOfDay, subDays } from "date-fns";
+import { endOfDay, format, isValid, parseISO, startOfDay, subDays } from "date-fns";
 
 import env from "./env";
 import { formatDurationMilliseconds, formatOffsetDate, formatOffsetTime } from "./utils/date";
@@ -25,7 +25,15 @@ import {
   startRawCache,
   utcDayChunks,
 } from "./utils/rawCache";
-import { saveWhoopAppToken, WHOOP_APP_TOKEN_FILE, WhoopAppApi } from "./whoopApp";
+import {
+  getWhoopAppTokenStatus,
+  keepAliveWhoopAppToken,
+  loginWhoopAppInIsolatedBrowser,
+  saveWhoopAppRefreshToken,
+  saveWhoopAppToken,
+  WHOOP_APP_TOKEN_FILE,
+  WhoopAppApi,
+} from "./whoopApp";
 
 const BASE_URL = "https://api.prod.whoop.com/developer/v2";
 const AUTH_URL = "https://api.prod.whoop.com/oauth/oauth2/auth";
@@ -234,14 +242,52 @@ async function runCli(): Promise<void> {
         describe:
           "Fetch one WHOOP API path (relative to /developer/v2, or a full https://api.prod.whoop.com URL) with the stored token and print its JSON, e.g. --get /cycle?limit=1",
       })
+      .option("app-login", {
+        type: "boolean",
+        default: false,
+        describe: `Open an isolated temporary Chrome window on app.whoop.com, capture the access + rotating refresh token cookies, close the window, and save them to ${WHOOP_APP_TOKEN_FILE}`,
+      })
       .option("app-token", {
         type: "string",
-        describe: `Save a WHOOP app access token (the whoop-auth-token cookie on id.whoop.com after signing in at app.whoop.com) to ${WHOOP_APP_TOKEN_FILE}; it lasts 24 hours and unlocks --app-get and \`garmin strain-compare\``,
+        describe: `Save a WHOOP app access token (whoop-auth-token cookie) to ${WHOOP_APP_TOKEN_FILE}; pair with --app-refresh-token or use --app-login for automatic renewal`,
+      })
+      .option("app-refresh-token", {
+        type: "string",
+        describe: `Save a WHOOP app refresh token (whoop-auth-refresh-token cookie on .whoop.com) to ${WHOOP_APP_TOKEN_FILE}; refreshes automatically on every run and in nightly cron`,
+      })
+      .option("app-keepalive", {
+        type: "boolean",
+        default: false,
+        describe:
+          "Rotate the saved WHOOP app refresh token if older than 12 hours or near expiry (called daily by cron)",
+      })
+      .option("app-status", {
+        type: "boolean",
+        default: false,
+        describe: "Print the saved WHOOP app session status (without printing any tokens)",
       })
       .option("app-get", {
         type: "string",
         describe:
           "Fetch one path from the WHOOP app's own API with the saved app token and print its JSON, e.g. --app-get '/home-service/v1/deep-dive/strain?date=2026-11-16'",
+      })
+      .option("strain-graph", {
+        type: "boolean",
+        default: false,
+        describe:
+          "Pull WHOOP app raw strain graph data for --days (default 7, including today) or --start/--end: per-day strain, raw unscaled day_strain, Strain Coach targets/contributors, workouts, and continuous heart_rate samples; add --raw for full verbatim BFF/trend/tilt-view payloads",
+      })
+      .option("step", {
+        type: "number",
+        choices: [6, 60, 600] as const,
+        default: 6 as const,
+        describe: "Heart-rate sampling step in seconds for --strain-graph (6, 60, or 600)",
+      })
+      .option("dry-run", {
+        type: "boolean",
+        default: false,
+        describe:
+          "Preview what --app-login, --app-token, --app-refresh-token, or --app-keepalive would write without changing disk or rotating tokens",
       })
       .option("auth-code", {
         type: "string",
@@ -258,21 +304,92 @@ async function runCli(): Promise<void> {
       })
       .option("refresh", REFRESH_OPTION)
       .epilogue(
-        `Every raw response is kept in ${RAW_DATA_DIR}/whoop, one file per UTC day for cycles, recovery, sleep and workouts. A day pulled ${SETTLE_DAYS} days after it ended is done and never pulled again; an earlier pull is saved as <day>.partial.json and pulled again on the next run. --get and --app-get always ask WHOOP.`,
+        `Every raw response is kept in ${RAW_DATA_DIR}/whoop (developer API under developer/, app API and --strain-graph under app/). A chunk pulled ${SETTLE_DAYS} days after its period ended is done and never pulled again; an earlier pull is saved as <chunk>.partial.json and pulled again on the next run. --get and --app-get always ask WHOOP. For durable app API access without 24-hour re-logins, sign in once with \`whoop-pull --app-login\`; nightly \`cron\` runs \`--app-keepalive\` to keep the rotating refresh token alive.`,
       )
       .parseAsync();
     startRawCache({ refresh: args.refresh });
 
+    if (args["app-status"]) {
+      const status = getWhoopAppTokenStatus();
+      console.log(
+        JSON.stringify(
+          {
+            ...status,
+            expiresAt: status.expiresAt ? new Date(status.expiresAt).toISOString() : undefined,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+
+    if (args["app-keepalive"]) {
+      const result = await keepAliveWhoopAppToken({
+        force: args.refresh,
+        dryRun: args["dry-run"],
+      });
+      console.log(result.message);
+      if (result.action === "missing" || result.action === "no-refresh-token") {
+        process.exit(1);
+      }
+      return;
+    }
+
+    if (args["app-login"]) {
+      if (args["dry-run"]) {
+        await loginWhoopAppInIsolatedBrowser({ dryRun: true });
+        console.log(
+          `Would open an isolated Chrome window on https://app.whoop.com/ and save the captured access + refresh tokens to ${WHOOP_APP_TOKEN_FILE}.`,
+        );
+        return;
+      }
+      const { userId, expiresAt, clientId } = await loginWhoopAppInIsolatedBrowser({
+        credentials: normalizeOptionalString(env.WHOOP_CREDENTIALS),
+      });
+      console.log(
+        `Saved durable WHOOP app session for user ${userId} (client ${clientId}); access token expires ${new Date(expiresAt).toLocaleString()} and will auto-refresh.`,
+      );
+      return;
+    }
+
     const appToken = normalizeOptionalString(args["app-token"]);
+    const appRefreshToken = normalizeOptionalString(args["app-refresh-token"]);
     if (args["app-token"] !== undefined && !appToken) {
       throw new Error(
-        "--app-token is empty. Get the token with `~/code/chrome-browsergate/scripts/invoke get-session https://app.whoop.com/` (sign in to WHOOP in Chrome first) and pass it.",
+        "--app-token is empty. Run `whoop-pull --app-login` to sign in in an isolated Chrome window and capture a self-refreshing session.",
+      );
+    }
+    if (args["app-refresh-token"] !== undefined && !appRefreshToken) {
+      throw new Error(
+        "--app-refresh-token is empty. Run `whoop-pull --app-login` or pass the `whoop-auth-refresh-token` cookie value from .whoop.com.",
       );
     }
     if (appToken) {
-      const { userId, expiresAt } = await saveWhoopAppToken(appToken);
+      const { userId, expiresAt, hasRefreshToken } = await saveWhoopAppToken(
+        appToken,
+        appRefreshToken,
+        { dryRun: args["dry-run"] },
+      );
+      const action = args["dry-run"] ? "Would save" : "Saved";
+      const suffix = hasRefreshToken
+        ? "with a rotating refresh token"
+        : "(no refresh token — pass --app-refresh-token or use --app-login for automatic renewal)";
       console.log(
-        `Saved the WHOOP app token for user ${userId}; it expires ${new Date(expiresAt).toLocaleString()}.`,
+        `${action} the WHOOP app token for user ${userId} ${suffix}; access expires ${new Date(expiresAt).toLocaleString()}.`,
+      );
+      return;
+    }
+    if (appRefreshToken) {
+      if (args["dry-run"]) {
+        console.log(
+          `Would exchange the provided refresh token via WHOOP Cognito proxy and save the rotated session to ${WHOOP_APP_TOKEN_FILE}.`,
+        );
+        return;
+      }
+      const { userId, expiresAt } = await saveWhoopAppRefreshToken(appRefreshToken);
+      console.log(
+        `Saved durable WHOOP app session for user ${userId}; access expires ${new Date(expiresAt).toLocaleString()} and will auto-refresh.`,
       );
       return;
     }
@@ -285,6 +402,60 @@ async function runCli(): Promise<void> {
           2,
         ),
       );
+      return;
+    }
+
+    if (args["strain-graph"]) {
+      const { start, end } = resolveStrainGraphRange(args.start, args.end, args.days);
+      const step = args.step as 6 | 60 | 600;
+      const result = await WhoopAppApi.connect().strainGraph({
+        start,
+        end,
+        stepSeconds: step,
+        includeRaw: args.raw,
+      });
+      const explicitFormat = process.argv.some(
+        (token) => token === "--format" || token === "-f" || token.startsWith("--format="),
+      );
+      const outputFormat = explicitFormat ? parseOutputFormat(args.format) : "json";
+      if (outputFormat === "json") {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        return;
+      }
+      const summaryColumns = [
+        "date",
+        "strain",
+        "raw_day_strain",
+        "target",
+        "avg_hr",
+        "max_hr",
+        "kilojoules",
+        "steps",
+        "workouts",
+        "hr_samples",
+      ] as const;
+      const summaryRows = result.days.map((day) => ({
+        date: day.date,
+        strain: day.strain == null ? "" : day.strain.toFixed(1),
+        raw_day_strain: day.rawDayStrain == null ? "" : day.rawDayStrain.toFixed(6),
+        target: day.target?.value == null ? "" : day.target.value.toFixed(1),
+        avg_hr: day.avgHeartRate ?? "",
+        max_hr: day.maxHeartRate ?? "",
+        kilojoules: day.kilojoules == null ? "" : Math.round(day.kilojoules),
+        steps: day.contributors?.steps.value ?? "",
+        workouts: day.workouts.map((w) => w.type).join(" | "),
+        hr_samples: day.heartRateSampleCount,
+      }));
+      if (outputFormat === "table") {
+        renderTableRecords(summaryRows);
+      } else {
+        process.stdout.write(
+          renderCsvRecords(
+            summaryRows as Record<(typeof summaryColumns)[number], CsvValue>[],
+            summaryColumns,
+          ),
+        );
+      }
       return;
     }
 
@@ -732,6 +903,31 @@ function resolveRange(startInput?: string, endInput?: string, daysInput?: number
     throw new Error("--days must be a positive number.");
   }
   const start = startInput ? parseDate(startInput, "start") : subDays(end, days);
+  if (start > end) {
+    throw new Error("Start time must be before end time.");
+  }
+  return { start, end };
+}
+
+function parseLocalDate(value: string, label: string, asEnd: boolean): Date {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+    const parsed = parseISO(value.trim());
+    if (!isValid(parsed)) throw new Error(`Invalid ${label} date: ${value}`);
+    return asEnd ? endOfDay(parsed) : startOfDay(parsed);
+  }
+  return parseDate(value, label);
+}
+
+function resolveStrainGraphRange(startInput?: string, endInput?: string, daysInput?: number) {
+  const now = new Date();
+  const end = endInput ? parseLocalDate(endInput, "end", true) : now;
+  const days = daysInput ?? DEFAULT_DAYS;
+  if (!Number.isFinite(days) || days <= 0) {
+    throw new Error("--days must be a positive number.");
+  }
+  const start = startInput
+    ? parseLocalDate(startInput, "start", false)
+    : subDays(startOfDay(end), Math.max(0, Math.floor(days) - 1));
   if (start > end) {
     throw new Error("Start time must be before end time.");
   }

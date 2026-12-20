@@ -1383,7 +1383,7 @@ const cli = createScript("garmin")
   )
   .command(
     "strain-compare",
-    "WHOOP's strain next to this script's estimate from WHOOP's 6-second heart rate and from Garmin's, per WHOOP day and workout. Needs a WHOOP app token (`whoop-pull --app-token`)",
+    "WHOOP's strain next to this script's estimate from WHOOP's 6-second heart rate and from Garmin's, per WHOOP day and workout. Needs a WHOOP app session (`whoop-pull --app-login`)",
     (cli) =>
       cli
         .option("days", {
