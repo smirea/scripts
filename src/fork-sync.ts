@@ -31,10 +31,7 @@ export const FORKS: Fork[] = [
   },
 ];
 
-/**
- * `blocked` (dirty tree, wrong branch, rebase conflict, diverged from the fork's remote) needs a person and is the only
- * outcome that notifies. `failed` covers everything that can fix itself by the next run, like the network or a build.
- */
+// "blocked" needs intervention in the checkout. "failed" includes transient fetch and build errors.
 export type Outcome =
   | { kind: "ok"; detail: string }
   | { kind: "blocked"; detail: string }
@@ -143,7 +140,7 @@ export async function syncFork(
 if (import.meta.main) {
   void createScript("fork-sync")
     .usage(
-      `$0 <command>\n\nKeeps forks of other people's projects current: rebases each fork's branch onto its upstream, force-pushes it to origin, and runs its install step. Forks are listed in FORKS in ${import.meta.path}. Each run overwrites ${LOG_DIR}/<fork>.log. Only a run that needs a person (uncommitted changes, wrong branch, a conflict) shows a notification; network and build failures just retry next run.`,
+      `$0 <command>\n\nKeeps forks of other people's projects current: rebases each fork's branch onto its upstream, force-pushes it to origin, and runs its install step. Forks are listed in FORKS in ${import.meta.path}. Each run overwrites ${LOG_DIR}/<fork>.log. On failure, start a Gemini Neon High repair thread in T3 Code. Only a failure to start the repair sends a Mac notification.`,
     )
     .command(
       "run",
@@ -155,13 +152,19 @@ if (import.meta.main) {
             choices: FORKS.map((fork) => fork.name),
             describe: "Sync only this fork.",
           })
+          .option("auto-fix", {
+            type: "boolean",
+            default: true,
+            describe:
+              "Start a T3 repair on failure. Use --no-auto-fix for retries from the repair thread.",
+          })
           .option("dry-run", {
             type: "boolean",
             default: false,
             describe:
               "Fetch and print the rebase, push and install it would do, without doing them.",
           }),
-      (argv) => run(argv.fork, argv.dryRun),
+      (argv) => run(argv.fork, argv.dryRun, argv.autoFix),
     )
     .command(
       "install",
@@ -190,7 +193,7 @@ if (import.meta.main) {
     .parseAsync();
 }
 
-async function run(only: string | undefined, dryRun: boolean): Promise<void> {
+async function run(only: string | undefined, dryRun: boolean, autoFix: boolean): Promise<void> {
   mkdirSync(LOG_DIR, { recursive: true });
   let failures = 0;
   for (const fork of FORKS.filter((fork) => !only || fork.name === only)) {
@@ -214,14 +217,55 @@ async function run(only: string | undefined, dryRun: boolean): Promise<void> {
     }
     log(`${outcome.kind}: ${outcome.detail}`);
     console.log(`${fork.name}: ${outcome.kind}: ${outcome.detail.split("\n")[0]}`);
-    if (outcome.kind !== "ok") failures++;
-    if (outcome.kind === "blocked" && !dryRun)
+    if (outcome.kind === "ok") continue;
+    failures++;
+    if (!autoFix) continue;
+    if (dryRun) {
+      log("[dry-run] Would start a Gemini Neon High repair thread in T3 Code.");
+      continue;
+    }
+    try {
+      const threadId = await startRepair(fork, logFile);
+      log(`Started T3 repair thread ${threadId}`);
+    } catch (error) {
+      log(`Could not start T3 repair: ${error}`);
       await notify(
-        `${fork.name} needs you`,
-        `${outcome.detail.split("\n")[0]!.replace(/:$/, ".")} Log: ${logFile}`,
+        `Could not start the ${fork.name} auto-fix`,
+        `Check T3 Code and retry fork-sync run. Log: ${logFile}`,
       );
+    }
   }
   if (failures) process.exitCode = 1;
+}
+
+async function startRepair(fork: Fork, logFile: string): Promise<string> {
+  const prompt = `Silently fix the failed ${fork.name} fork-sync update in this checkout. Read ${logFile} for diagnostics.
+Reconcile origin/${fork.branch} as needed and rebase ${fork.branch} onto ${fork.upstream}/${fork.branch}. Preserve upstream changes and the fork's features. Resolve conflicts, fix update-related build failures and verify the result.
+Do not disturb unrelated local edits, another branch or an existing Git operation. If unsafe to proceed, leave the checkout alone for the next scheduled retry.
+After a manual rebase, fork-sync would reject the rewritten history as diverged. Push the verified result to origin/${fork.branch} with --force-with-lease against the remote tip you reconciled. No PR.
+Finish the sync and reinstall with ~/bin/fork-sync run --fork ${fork.name} --no-auto-fix. Always include --no-auto-fix on retries. Do not notify or ask the user.
+Once that command succeeds and you verify the update, call t3_thread_organize with action "settle" on this thread before finishing.`;
+  const result = await exec([
+    "t3",
+    "thread",
+    "start",
+    "--json",
+    "--provider",
+    "antigravity",
+    "--model",
+    "gemini-4-neon",
+    "--option",
+    "thought_level=high",
+    "--title",
+    `Fix ${fork.name} fork sync`,
+    fork.dir,
+    prompt,
+  ]);
+  if (result.code !== 0) throw new Error(result.output || `t3 exited with code ${result.code}`);
+  const launch = JSON.parse(result.stdout);
+  if (!launch?.threadId || !launch.runId)
+    throw new Error(`T3 did not start a run: ${result.output}`);
+  return launch.threadId;
 }
 
 async function notify(title: string, message: string): Promise<void> {

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -61,4 +61,58 @@ test("uncommitted changes in the fork checkout block the sync before anything mo
   const before = git(checkout, "rev-parse", "HEAD");
   expect((await syncFork(fork, quiet)).kind).toBe("blocked");
   expect(git(checkout, "rev-parse", "HEAD")).toBe(before);
+});
+
+function runSync(home: string, t3: string, ...args: string[]) {
+  const bin = path.join(home, "bin");
+  mkdirSync(bin, { recursive: true });
+  const calls = path.join(home, "calls");
+  writeFileSync(calls, "");
+  writeFileSync(
+    path.join(bin, "t3"),
+    `#!/bin/sh
+echo "t3 $*" >> "$HOME/calls"
+${t3}
+`,
+    { mode: 0o755 },
+  );
+  writeFileSync(path.join(bin, "osascript"), '#!/bin/sh\necho "osascript $*" >> "$HOME/calls"\n', {
+    mode: 0o755,
+  });
+  const result = Bun.spawnSync(
+    [process.execPath, "--no-env-file", path.join(import.meta.dir, "fork-sync.ts"), "run", ...args],
+    {
+      env: { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin` },
+    },
+  );
+  expect(result.stderr.toString()).toBe("");
+  expect(result.exitCode).toBe(1);
+  return readFileSync(calls, "utf8");
+}
+
+test("a conflict starts a silent Neon High repair with a non-recursive retry and settlement", () => {
+  const { upstream, checkout } = setup();
+  const home = path.dirname(checkout);
+  commit(upstream, "ours.txt", "upstream conflict");
+  mkdirSync(path.join(home, "code"));
+  symlinkSync(checkout, path.join(home, "code/tinybar"));
+  const calls = runSync(home, `echo '{"threadId":"thread","runId":"run"}'`);
+  expect(calls).toContain(
+    "t3 thread start --json --provider antigravity --model gemini-4-neon --option thought_level=high",
+  );
+  expect(calls).toContain(path.join(home, "code/tinybar"));
+  expect(calls).toContain("fork-sync run --fork tinybar --no-auto-fix");
+  expect(calls).toContain('t3_thread_organize with action "settle"');
+  expect(calls).not.toContain("osascript");
+});
+
+test("a failed sync only notifies if T3 cannot start a run", () => {
+  const home = mkdtempSync(path.join(tmpdir(), "fork-sync-"));
+  dirs.push(home);
+  expect(runSync(home, "exit 1")).toContain("osascript -e display notification");
+  expect(runSync(home, `echo '{"threadId":"thread","runId":null}'`)).toContain(
+    "Could not start the tinybar auto-fix",
+  );
+  expect(runSync(home, "exit 1", "--no-auto-fix")).toBe("");
+  expect(runSync(home, "exit 1", "--dry-run")).toBe("");
 });
