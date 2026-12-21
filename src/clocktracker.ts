@@ -177,13 +177,19 @@ async function runCli(): Promise<void> {
       type: "string",
       describe: "Override the BG Stats database path when using --write.",
     })
+    .option("open-chrome", {
+      type: "boolean",
+      default: false,
+      describe:
+        "Launch Google Chrome on clocktracker.app if BrowserGate is not connected (off by default to avoid opening tabs in your personal browser).",
+    })
     .example("$0 --since 2026-07-01", "Read games since July 1 as BG Stats JSON.")
     .example("$0 --format table", "Show games from the past week in a table.")
     .example("$0 --write", "Update existing source plays and record new ones in BG Stats.")
     .parseAsync();
 
   const since = parseSince(argv.since);
-  const { profile, games } = await fetchClockTrackerData();
+  const { profile, games } = await fetchClockTrackerData(argv["open-chrome"]);
   const bgStatsPlayerNames = readBgStatsPlayerNames();
   const filteredGames = games.filter((game) => clockTrackerDate(game.date) >= since);
   const plays = filteredGames.map((game) => toBgStatsPlay(game, profile, bgStatsPlayerNames));
@@ -209,12 +215,12 @@ function parseSince(value: string): string {
   return value;
 }
 
-async function fetchClockTrackerData(): Promise<{
+async function fetchClockTrackerData(allowOpenChrome: boolean): Promise<{
   profile: ClockTrackerProfile;
   games: ClockTrackerGame[];
 }> {
   const browserGate = browserGatePath();
-  await ensureBrowserGateConnection(browserGate);
+  await ensureBrowserGateConnection(browserGate, allowOpenChrome);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const session = getBrowserGateSession(browserGate);
     const headers = sessionHeaders(session);
@@ -265,7 +271,10 @@ function getBrowserGateSession(browserGate: string): BrowserGateSession {
   return session as BrowserGateSession;
 }
 
-async function ensureBrowserGateConnection(browserGate: string): Promise<void> {
+async function ensureBrowserGateConnection(
+  browserGate: string,
+  allowOpenChrome: boolean,
+): Promise<void> {
   try {
     runBrowserGate(browserGate, ["tabs", "list", "--json"]);
     return;
@@ -274,6 +283,12 @@ async function ensureBrowserGateConnection(browserGate: string): Promise<void> {
     if (!/extension is not connected|local Browser Gate bridge/iu.test(message)) {
       throw error;
     }
+  }
+
+  if (!allowOpenChrome) {
+    throw new Error(
+      `BrowserGate is not connected in Chrome. Enable or reload Browser Gate in chrome://extensions, or rerun with --open-chrome to launch Google Chrome on ${API_BASE_URL}.`,
+    );
   }
 
   openChrome(API_BASE_URL);

@@ -170,6 +170,7 @@ function readClockTrackerPlays(since: string): ClockTrackerPlay[] {
       "--since",
       since,
       "--format=bgstats",
+      "--open-chrome",
     ],
     "ClockTracker",
     120_000,

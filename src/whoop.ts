@@ -287,7 +287,13 @@ async function runCli(): Promise<void> {
         type: "boolean",
         default: false,
         describe:
-          "Preview what --app-login, --app-token, --app-refresh-token, or --app-keepalive would write without changing disk or rotating tokens",
+          "Preview what --login, --app-login, --app-token, --app-refresh-token, or --app-keepalive would do without opening a browser, changing disk, or rotating tokens",
+      })
+      .option("login", {
+        type: "boolean",
+        default: false,
+        describe:
+          "Open the WHOOP developer OAuth authorization URL in your default browser to obtain an --auth-code",
       })
       .option("auth-code", {
         type: "string",
@@ -469,6 +475,30 @@ async function runCli(): Promise<void> {
     const clientSecret = env.WHOOP_CLIENT_SECRET;
     const envRedirectUri = normalizeOptionalString(env.WHOOP_REDIRECT_URI);
     const redirectUri = normalizeOptionalString(args["redirect-uri"]) ?? envRedirectUri;
+
+    if (args.login) {
+      if (!redirectUri) {
+        throw new Error(
+          "WHOOP_REDIRECT_URI is not set. Configure it in env-manager or pass --redirect-uri with the URI registered in WHOOP Developer Dashboard.",
+        );
+      }
+      const authUrl = buildAuthUrl(clientId, redirectUri);
+      if (args["dry-run"]) {
+        console.log(
+          [
+            "Would open the WHOOP developer authorization URL in your default browser:",
+            `  ${authUrl}`,
+            "After approving access, rerun:",
+            "  whoop-pull --auth-code <code>",
+          ].join("\n"),
+        );
+        return;
+      }
+      openAuthorizationUrl(clientId, redirectUri);
+      console.log(buildManualAuthorizationMessage(clientId, redirectUri, { opened: true }));
+      return;
+    }
+
     const authCode = normalizeOptionalString(args["auth-code"]);
     let refreshToken = providedRefreshToken ?? normalizeOptionalString(env.WHOOP_REFRESH_TOKEN);
     let pendingAccessToken: Promise<string> | undefined;
@@ -495,11 +525,10 @@ async function runCli(): Promise<void> {
     } else if (!refreshToken) {
       if (!redirectUri) {
         throw new Error(
-          "WHOOP_REFRESH_TOKEN is not set. Configure WHOOP_REDIRECT_URI in env-manager or pass --redirect-uri so the script can open the WHOOP authorization URL.",
+          "WHOOP_REFRESH_TOKEN is not set. Configure WHOOP_REDIRECT_URI in env-manager or pass --redirect-uri, then run `whoop-pull --login`.",
         );
       }
-      openAuthorizationUrl(clientId, redirectUri);
-      throw new Error(buildManualAuthorizationMessage(clientId, redirectUri));
+      throw new Error(buildManualAuthorizationMessage(clientId, redirectUri, { opened: false }));
     } else if (providedRefreshToken) {
       await accessToken();
     }
@@ -520,18 +549,19 @@ async function runCli(): Promise<void> {
             [
               message,
               "The stored WHOOP_REFRESH_TOKEN may be expired, already rotated, or may actually be an access token.",
-              "Configure WHOOP_REDIRECT_URI in env-manager or pass --redirect-uri, then reauthorize with `whoop-pull --auth-code <code>`.",
+              "Configure WHOOP_REDIRECT_URI in env-manager or pass --redirect-uri, then run `whoop-pull --login` and `whoop-pull --auth-code <code>`.",
             ].join("\n"),
           );
         }
-        openAuthorizationUrl(clientId, redirectUri);
+        const authUrl = buildAuthUrl(clientId, redirectUri);
         throw new Error(
           [
             message,
             "The stored WHOOP_REFRESH_TOKEN may be expired, already rotated, or may actually be an access token.",
-            "The WHOOP authorization URL has been opened in your default browser.",
-            "Approve access, then copy the `code` query parameter from the redirect URL and rerun:",
+            "Run `whoop-pull --login` to open the authorization URL in your browser (or open the URL below manually), then rerun:",
             "  whoop-pull --auth-code <code>",
+            "",
+            `Auth URL: ${authUrl}`,
           ].join("\n"),
         );
       }
@@ -985,11 +1015,19 @@ function openAuthorizationUrl(clientId: string, redirectUri: string): void {
   }
 }
 
-function buildManualAuthorizationMessage(clientId: string, redirectUri: string): string {
+function buildManualAuthorizationMessage(
+  clientId: string,
+  redirectUri: string,
+  options: { opened: boolean },
+): string {
   const authUrl = buildAuthUrl(clientId, redirectUri);
   return [
-    "WHOOP_REFRESH_TOKEN is not set.",
-    "The WHOOP authorization URL has been opened in your default browser.",
+    ...(options.opened
+      ? ["The WHOOP authorization URL has been opened in your default browser."]
+      : [
+          "WHOOP_REFRESH_TOKEN is not set.",
+          "Run `whoop-pull --login` to open the WHOOP authorization URL in your browser, or open the Auth URL below manually.",
+        ]),
     "Approve access, then copy the `code` query parameter from the redirect URL and rerun:",
     "  whoop-pull --auth-code <code>",
     "If you already have a refresh token, save it directly with:",
