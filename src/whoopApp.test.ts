@@ -1,54 +1,18 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 
 import {
-  mergeCycleWeeks,
-  parseStrainDeepDive,
+  buildDailyStatsRowsFromCloud,
   pickWhoopCookies,
-  refreshWhoopAppToken,
-  type AppToken,
-  type WhoopCycleDetails,
+  splitDayRange,
+  WhoopAppApi,
+  WhoopCloudAuthError,
+  type StrainGraphResult,
+  type WhoopActivityRecord,
+  type WhoopDayRecord,
 } from "./whoopApp";
-
-const cycle = (workouts: string[]): WhoopCycleDetails => ({
-  cycle: {
-    id: 1,
-    during: "['2026-12-06T04:44:04.690Z','2026-12-07T05:44:07.490Z')",
-    days: "['2026-12-06','2026-12-07')",
-    scaled_strain: 8.8,
-    day_avg_heart_rate: 80,
-  },
-  workouts: workouts.map((id) => ({
-    during: "['2026-12-06T19:26:43.000Z','2026-12-06T20:26:43.000Z')",
-    sport_id: -1,
-    activity_id: id,
-    score: 8,
-    average_heart_rate: 129,
-  })),
-  v2_activities: workouts.map((id) => ({ id, translated_type: "Activity" })),
-});
 
 const fakeJwt = (payload: Record<string, unknown>) =>
   `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
-
-test("a cycle across a week boundary keeps the workouts from both weeks' copies", () => {
-  // WHOOP lists only the workouts inside the requested week, so each copy of the cycle has a different set.
-  const [merged] = mergeCycleWeeks(
-    [[cycle(["sunday"])], [cycle(["monday"])]],
-    Date.parse("2026-12-03T06:00Z"),
-    Date.parse("2026-12-10T06:00Z"),
-  );
-  expect(merged!.workouts.map((workout) => workout.activity_id).toSorted()).toEqual([
-    "monday",
-    "sunday",
-  ]);
-  expect(merged!.v2_activities.map((activity) => activity.id).toSorted()).toEqual([
-    "monday",
-    "sunday",
-  ]);
-});
 
 test("browser cookie capture requires both WHOOP tokens and ignores lookalike domains", () => {
   const access = fakeJwt({ exp: 2_000_000_000, client_id: "37365lrcda1js3fapqfe2n40eh" });
@@ -81,100 +45,223 @@ test("browser cookie capture requires both WHOOP tokens and ignores lookalike do
   });
 });
 
-test("refreshing persists the rotated refresh token and concurrent callers reuse it without double-spending", async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "whoop-token-test-"));
-  const tokenFile = path.join(dir, "app_tokens.json");
-  try {
-    const initial: AppToken = {
-      accessToken: fakeJwt({ exp: 1, client_id: "37365lrcda1js3fapqfe2n40eh" }),
-      refreshToken: "refresh-v1",
-      expiresAt: Date.now() - 1000,
-      userId: 42,
-      clientId: "37365lrcda1js3fapqfe2n40eh",
-    };
-    writeFileSync(tokenFile, JSON.stringify(initial), { mode: 0o600 });
-
-    let calls = 0;
-    const refreshFn = async (rt: string, clientId: string) => {
-      calls += 1;
-      expect(rt).toBe("refresh-v1");
-      expect(clientId).toBe("37365lrcda1js3fapqfe2n40eh");
-      return {
-        accessToken: fakeJwt({ exp: Math.floor(Date.now() / 1000) + 86_400, client_id: clientId }),
-        refreshToken: "refresh-v2",
-        expiresAt: Date.now() + 86_400_000,
-        clientId,
-      };
-    };
-
-    const [first, second] = await Promise.all([
-      refreshWhoopAppToken({ tokenFile, refreshFn }),
-      refreshWhoopAppToken({ tokenFile, refreshFn }),
-    ]);
-
-    expect(calls).toBe(1);
-    expect(first.refreshToken).toBe("refresh-v2");
-    expect(second.refreshToken).toBe("refresh-v2");
-    const saved = JSON.parse(readFileSync(tokenFile, "utf8")) as AppToken;
-    expect(saved.refreshToken).toBe("refresh-v2");
-    expect(saved.accessToken).toBe(first.accessToken);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("splitDayRange partitions inclusive day ranges cleanly without overlap or gaps", () => {
+  expect(splitDayRange("2026-12-01", "2026-12-07", 14)).toEqual([
+    { from: "2026-12-01", to: "2026-12-07" },
+  ]);
+  expect(splitDayRange("2026-12-01", "2026-12-30", 14)).toEqual([
+    { from: "2026-12-01", to: "2026-12-14" },
+    { from: "2026-12-15", to: "2026-12-28" },
+    { from: "2026-12-29", to: "2026-12-30" },
+  ]);
+  expect(() => splitDayRange("2026-12-10", "2026-12-05", 14)).toThrow();
 });
 
-test("strain deep-dive scales 0..1 gauge fractions to WHOOP's 0..21 strain scale", () => {
-  const parsed = parseStrainDeepDive({
-    sections: [
-      {
-        items: [
+test("strainGraph syncs remaining batches and splits 6s reads across 14-day chunks", async () => {
+  const requests: string[] = [];
+  const fetchMock = async (input: string | URL | Request) => {
+    const url = new URL(
+      typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
+    );
+    requests.push(`${url.pathname}${url.search}`);
+
+    if (url.pathname === "/api/whoop/sync") {
+      const from = url.searchParams.get("from");
+      if (from === "2026-12-01" && url.searchParams.get("to") === "2026-12-20") {
+        return Response.json({
+          status: "synced",
+          days: ["2026-12-07", "2026-12-20"],
+          fetchedDays: ["2026-12-07"],
+          remainingDays: ["2026-12-01", "2026-12-06"],
+          activities: 0,
+          syncedAt: "2026-12-21T00:00:00Z",
+        });
+      }
+      return Response.json({
+        status: "synced",
+        days: ["2026-12-01", "2026-12-06"],
+        fetchedDays: ["2026-12-01"],
+        remainingDays: [],
+        activities: 0,
+        syncedAt: "2026-12-21T00:00:01Z",
+      });
+    }
+
+    if (url.pathname === "/api/whoop-strain-graph") {
+      const chunkFrom = url.searchParams.get("from")!;
+      const chunkTo = url.searchParams.get("to")!;
+      const body: StrainGraphResult = {
+        range: { start: chunkFrom, end: chunkTo, stepSeconds: 6 },
+        note: "cached",
+        days: [
           {
-            type: "SCORE_GAUGE",
-            content: {
-              id: "STRAIN_SCORE_GAUGE",
-              score_display: "8.1",
-              score_target: 10 / 21,
-              lower_optimal_percentage: 8 / 21,
-              higher_optimal_percentage: 12 / 21,
-            },
-          },
-          {
-            type: "CONTRIBUTORS_TILE",
-            content: {
-              id: "STRAIN_CONTRIBUTORS_TILE",
-              metrics: [
-                {
-                  id: "CONTRIBUTORS_TILE_HR_ZONES_1_3",
-                  icon: "HR_ZONES_1_3",
-                  status: "0:03",
-                  status_subtitle: "0:08",
-                  status_type: "LOWER_NEGATIVE",
-                },
-                {
-                  id: "CONTRIBUTORS_TILE_STEPS",
-                  icon: "STEPS",
-                  status: "19,558",
-                  status_subtitle: "7,536",
-                  status_type: "HIGHER_POSITIVE",
-                },
-              ],
-            },
+            date: chunkFrom,
+            cycleId: 1,
+            start: `${chunkFrom}T06:00:00Z`,
+            end: `${chunkFrom}T22:00:00Z`,
+            dataState: "complete",
+            settled: true,
+            strain: 11.2,
+            rawDayStrain: 0.123,
+            kilojoules: 9000,
+            avgHeartRate: 72,
+            maxHeartRate: 155,
+            recoveryScore: 80,
+            restingHeartRate: 54,
+            hrvMs: 75,
+            target: null,
+            contributors: null,
+            workouts: [],
+            heartRateSampleCount: 1,
+            heartRate: [{ time: Date.parse(`${chunkFrom}T12:00:00Z`), bpm: 72 }],
           },
         ],
-      },
-    ],
+      };
+      return Response.json(body);
+    }
+
+    return new Response("not found", { status: 404 });
+  };
+
+  const api = WhoopAppApi.connect({
+    apiUrl: "https://a-better-me.stf.lol",
+    ownerToken: "secret-owner-token",
+    fetchFn: fetchMock,
   });
 
-  expect(parsed.score).toBe(8.1);
-  expect(parsed.target).toEqual({ value: 10, low: 8, high: 12 });
-  expect(parsed.contributors.hrZones1To3).toEqual({
-    value: "0:03",
-    baseline: "0:08",
-    trend: "LOWER_NEGATIVE",
+  const graph = await api.strainGraph({
+    from: "2026-12-01",
+    to: "2026-12-20",
+    stepSeconds: 6,
+    timeZone: "America/Chicago",
   });
-  expect(parsed.contributors.steps).toEqual({
-    value: "19,558",
-    baseline: "7,536",
-    trend: "HIGHER_POSITIVE",
+
+  expect(requests).toEqual([
+    "/api/whoop/sync?from=2026-12-01&to=2026-12-20&tz=America%2FChicago",
+    "/api/whoop/sync?from=2026-12-01&to=2026-12-06&tz=America%2FChicago",
+    "/api/whoop-strain-graph?from=2026-12-01&to=2026-12-14&step=6&tz=America%2FChicago",
+    "/api/whoop-strain-graph?from=2026-12-15&to=2026-12-20&step=6&tz=America%2FChicago",
+  ]);
+  expect(graph.days.map((d) => d.date)).toEqual(["2026-12-01", "2026-12-15"]);
+});
+
+test("ensureSynced surfaces WhoopCloudAuthError when Cloudflare requires sign-in", async () => {
+  const api = WhoopAppApi.connect({
+    apiUrl: "https://a-better-me.stf.lol",
+    ownerToken: "secret-owner-token",
+    fetchFn: async () =>
+      Response.json({ status: "auth_required", reason: "refresh token expired" }),
   });
+
+  await expect(
+    api.ensureSynced({ from: "2026-12-20", to: "2026-12-21", timeZone: "America/Chicago" }),
+  ).rejects.toThrow(WhoopCloudAuthError);
+});
+
+test("buildDailyStatsRowsFromCloud maps Cloudflare WHOOP rows and workouts into daily summaries", () => {
+  const days: WhoopDayRecord[] = [
+    {
+      id: "2026-12-20",
+      cycleId: -200,
+      startedAt: "2026-12-20T05:30:00Z",
+      endedAt: "2026-12-21T05:15:00Z",
+      dataState: "complete",
+      timezoneOffset: "-06:00",
+      strain: 13.45,
+      rawDayStrain: 0.21,
+      strainTarget: 12.5,
+      strainTargetLow: 10.5,
+      strainTargetHigh: 14.5,
+      kilojoules: 10200,
+      avgHeartRate: 74,
+      maxHeartRate: 168,
+      recoveryScore: 82,
+      restingHeartRate: 53,
+      hrvMs: 78.4,
+      spo2Avg: 97.5,
+      skinTempC: 33.4,
+      respiratoryRate: 14.8,
+      sleepScore: 91,
+      sleepStartAt: "2026-12-20T05:30:00Z",
+      sleepEndAt: "2026-12-20T13:30:00Z",
+      sleepSeconds: 7 * 3600 + 30 * 60,
+      deepSeconds: 95 * 60,
+      lightSeconds: 245 * 60,
+      remSeconds: 110 * 60,
+      awakeSeconds: 30 * 60,
+      sleepEfficiency: 93.8,
+      sleepConsistency: 88,
+      sleepNeedSeconds: 8 * 3600,
+      sleepDebtSeconds: 15 * 60,
+      steps: 12345,
+      contributors: null,
+      syncedAt: "2026-12-21T06:00:00Z",
+      settled: false,
+      stressSeries: [],
+      heartRateSeries: [],
+    },
+  ];
+  const activities: WhoopActivityRecord[] = [
+    {
+      id: "w-2",
+      cycleId: -200,
+      day: "2026-12-20",
+      name: "Strength Trainer",
+      activityType: "weightlifting",
+      sportId: 45,
+      startedAt: "2026-12-20T22:00:00Z",
+      endedAt: "2026-12-20T23:00:00Z",
+      durationSeconds: 3600,
+      strain: 10.2,
+      rawIntensityScore: null,
+      cumulativeWorkoutIntensity: null,
+      calories: 410,
+      kilojoules: 1715,
+      averageHeartRate: 121,
+      maxHeartRate: 158,
+      zoneDurations: null,
+      heartRateSeries: [],
+    },
+    {
+      id: "w-1",
+      cycleId: -200,
+      day: "2026-12-20",
+      name: "Walking",
+      activityType: "walking",
+      sportId: 63,
+      startedAt: "2026-12-20T15:00:00Z",
+      endedAt: "2026-12-20T15:45:00Z",
+      durationSeconds: 2700,
+      strain: 5.4,
+      rawIntensityScore: null,
+      cumulativeWorkoutIntensity: null,
+      calories: 180,
+      kilojoules: 753,
+      averageHeartRate: 102,
+      maxHeartRate: 118,
+      zoneDurations: null,
+      heartRateSeries: [],
+    },
+  ];
+
+  const rows = buildDailyStatsRowsFromCloud(days, activities);
+  expect(rows).toEqual([
+    {
+      date: "2026-12-20",
+      strain: 13,
+      recovery: 82,
+      RHR: 53,
+      HRV: 78,
+      activities:
+        "Walking: 5.4 strain at 09:00 for 45m\nStrength Trainer: 10 strain at 16:00 for 1h",
+      sleep_start: "23:30",
+      sleep_duration: "7h 30m",
+      sleep_rem: "1h 50m",
+      sleep_deep: "1h 35m",
+      sleep_light: "4h 5m",
+      sleep_efficiency: 94,
+      sleep_performance: 91,
+      sleep_consistency: 88,
+    },
+  ]);
 });

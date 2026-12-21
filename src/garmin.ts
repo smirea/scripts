@@ -47,7 +47,7 @@ import {
   renderTableRecords,
   type CsvValue,
 } from "./utils/output";
-import { parseWhoopRange, WhoopAppApi } from "./whoopApp";
+import { WhoopAppApi } from "./whoopApp";
 
 // The band syncs through the phone, so a day's readings can still arrive a day or two after it ends.
 const DAY_SETTLE_DAYS = 2;
@@ -1055,15 +1055,19 @@ const COMPARE_COLUMNS = [
  * (labeled by its start day) and per WHOOP workout. The WHOOP-HR column separates formula error from sensor differences.
  */
 async function fetchStrainComparison(personal: PersonalApi, whoop: WhoopAppApi, range: Range) {
-  const cycles = (await whoop.cycles(range.start.getTime(), addDays(range.end, 1).getTime()))
-    .map((details) => {
-      const window = parseWhoopRange(details.cycle.during);
-      // WHOOP labels a cycle by its first day even when it starts the evening before (days "['2026-11-12','2026-11-13')").
-      const date =
-        details.cycle.days.match(/\d{4}-\d{2}-\d{2}/)?.[0] ?? day(new Date(window.start));
-      return { details, date, start: window.start, end: window.end ?? Date.now() };
-    })
-    .filter((cycle) => cycle.date >= day(range.start) && cycle.date <= day(range.end))
+  const graph = await whoop.strainGraph({
+    from: day(range.start),
+    to: day(range.end),
+    stepSeconds: 6,
+  });
+  const cycles = graph.days
+    .filter((entry) => entry.start != null)
+    .map((entry) => ({
+      entry,
+      date: entry.date,
+      start: Date.parse(entry.start!),
+      end: entry.end ? Date.parse(entry.end) : Date.now(),
+    }))
     .toSorted((a, b) => a.start - b.start);
   if (cycles.length === 0) {
     throw new Error(
@@ -1071,7 +1075,7 @@ async function fetchStrainComparison(personal: PersonalApi, whoop: WhoopAppApi, 
     );
   }
   const dates = eachDay({ start: startOfDay(cycles[0]!.start), end: new Date(cycles.at(-1)!.end) });
-  const [allDay, garminActivities, whoopHeartRate] = await Promise.all([
+  const [allDay, garminActivities] = await Promise.all([
     fetchAllDayHeartRate(personal, dates),
     fetchActivities(personal, dates[0]!, dates.at(-1)!).then((activities) =>
       mapLimited(
@@ -1080,9 +1084,8 @@ async function fetchStrainComparison(personal: PersonalApi, whoop: WhoopAppApi, 
         (activity) => fetchActivityHeartRate(personal, activity.activityId!),
       ),
     ),
-    mapLimited(cycles, 2, (cycle) => whoop.heartRate(cycle.start, cycle.end)),
   ]);
-  const whoopStreams = [whoopHeartRate.flat()];
+  const whoopStreams = [cycles.flatMap((cycle) => cycle.entry.heartRate)];
 
   const rows: Record<(typeof COMPARE_COLUMNS)[number], CsvValue>[] = [];
   const timelines: { date: string; points: Record<string, number | null>[] }[] = [];
@@ -1112,23 +1115,12 @@ async function fetchStrainComparison(personal: PersonalApi, whoop: WhoopAppApi, 
       garmin_avg_hr: averageHeartRate(allDay, garminActivities, start, end),
     });
   };
-  for (const { details, date, start, end } of cycles) {
-    compare(date, "day", start, end, details.cycle.scaled_strain, details.cycle.day_avg_heart_rate);
-    for (const workout of [...details.workouts].toSorted((a, b) =>
-      a.during.localeCompare(b.during),
-    )) {
-      const window = parseWhoopRange(workout.during);
-      const name =
-        details.v2_activities.find((activity) => activity.id === workout.activity_id)
-          ?.translated_type ?? `sport ${workout.sport_id}`;
-      compare(
-        date,
-        name,
-        window.start,
-        window.end ?? end,
-        workout.score,
-        workout.average_heart_rate,
-      );
+  for (const { entry, date, start, end } of cycles) {
+    compare(date, "day", start, end, entry.strain, entry.avgHeartRate);
+    for (const workout of [...entry.workouts].toSorted((a, b) => a.start.localeCompare(b.start))) {
+      const wStart = Date.parse(workout.start);
+      const wEnd = workout.end ? Date.parse(workout.end) : end;
+      compare(date, workout.type, wStart, wEnd, workout.strain, workout.avgHeartRate);
     }
     const fromWhoop = strainTimeline([], whoopStreams, start, end, COMPARE_STEP_MS);
     const fromGarmin = strainTimeline(allDay, garminActivities, start, end, COMPARE_STEP_MS);
@@ -1413,7 +1405,10 @@ const cli = createScript("garmin")
     async (argv) => {
       const outputFormat = parseOutputFormat(argv.format);
       const range = resolveRange(argv);
-      const whoop = WhoopAppApi.connect();
+      const whoop = WhoopAppApi.connect({
+        apiUrl: env.ABM_API_URL,
+        ownerToken: env.ABM_OWNER_TOKEN,
+      });
       const { rows, timelines } = await fetchStrainComparison(PersonalApi.connect(), whoop, range);
       if (outputFormat === "json") return void writeJson({ rows, timelines });
       if (outputFormat !== "table")

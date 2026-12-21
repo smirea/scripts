@@ -4,12 +4,29 @@ import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-import { decodeJwtClaims, saveWhoopAppToken, WHOOP_WEB_CLIENT_ID } from "./whoopApp";
+export const WHOOP_WEB_CLIENT_ID = "37365lrcda1js3fapqfe2n40eh";
 
 const ACCESS_COOKIE = "whoop-auth-token";
 const REFRESH_COOKIE = "whoop-auth-refresh-token";
 const LOGIN_URL = "https://app.whoop.com/";
 const LOOKS_JWT = /^eyJ[\w-]+\.[\w-]+\.[\w-]+$/;
+
+export interface JwtClaims {
+  exp?: number;
+  client_id?: string;
+  "custom:user_id"?: string | number;
+}
+
+export function decodeJwtClaims(jwt: string): JwtClaims {
+  const part = jwt.split(".")[1];
+  if (!part) return {};
+  try {
+    const parsed = JSON.parse(Buffer.from(part, "base64url").toString("utf8")) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as JwtClaims) : {};
+  } catch {
+    return {};
+  }
+}
 
 export interface CdpCookie {
   name: string;
@@ -20,7 +37,7 @@ export interface CdpCookie {
 export interface CapturedBrowserTokens {
   accessToken: string;
   refreshToken: string;
-  clientId: string | null;
+  clientId: string;
 }
 
 function decodeCookieValue(value: string): string {
@@ -64,7 +81,7 @@ export function pickWhoopCookies(cookies: readonly CdpCookie[]): CapturedBrowser
   return {
     accessToken: access.value,
     refreshToken: refresh.value,
-    clientId: decodeJwtClaims(access.value).client_id ?? null,
+    clientId: decodeJwtClaims(access.value).client_id ?? WHOOP_WEB_CLIENT_ID,
   };
 }
 
@@ -229,16 +246,16 @@ async function tryAutoFillSignInForm(port: number, credentials: string): Promise
  * Opens a fresh temporary Chrome window on app.whoop.com (never touching the user's personal profile), optionally
  * pre-fills `WHOOP_CREDENTIALS` on the plain sign-in form, waits for sign-in / SMS verification, captures
  * `whoop-auth-token` and `whoop-auth-refresh-token` over CDP `Storage.getCookies`, closes the window, deletes the
- * temp profile, and saves the durable rotating session.
+ * temp profile, and returns the captured tokens so the caller can push them to Cloudflare.
  */
 export async function loginWhoopAppInIsolatedBrowser(options?: {
   timeoutMs?: number;
   dryRun?: boolean;
   credentials?: string;
-}): Promise<{ userId: number; expiresAt: number; clientId: string }> {
+}): Promise<CapturedBrowserTokens> {
   const browser = findChromeBinary();
   if (options?.dryRun) {
-    return { userId: 0, expiresAt: 0, clientId: WHOOP_WEB_CLIENT_ID };
+    return { accessToken: "", refreshToken: "", clientId: WHOOP_WEB_CLIENT_ID };
   }
   const timeoutMs = options?.timeoutMs ?? 10 * 60_000;
   const port = await freeLoopbackPort();
@@ -355,12 +372,7 @@ export async function loginWhoopAppInIsolatedBrowser(options?: {
           // Cleanup kills child if still alive.
         }
         for (let i = 0; i < 20 && !exited; i += 1) await Bun.sleep(150);
-        const saved = await saveWhoopAppToken(captured.accessToken, captured.refreshToken);
-        return {
-          userId: saved.userId,
-          expiresAt: saved.expiresAt,
-          clientId: captured.clientId ?? WHOOP_WEB_CLIENT_ID,
-        };
+        return captured;
       }
       await Bun.sleep(500);
     }
