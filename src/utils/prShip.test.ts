@@ -13,6 +13,7 @@ function fakeGitHub({
   reviewDoneAt = 0,
   reviewState = "APPROVED",
   reviewBody = `claude-opus-5-5 · high\n\n<!-- reviewer:${"a".repeat(64)} -->`,
+  reviewerCheckConclusion,
   humanCommentAt,
   durations = {},
   mergeable = "MERGEABLE",
@@ -23,6 +24,7 @@ function fakeGitHub({
   reviewDoneAt?: number | null;
   reviewState?: string;
   reviewBody?: string;
+  reviewerCheckConclusion?: string;
   humanCommentAt?: number;
   durations?: Record<string, number>;
   mergeable?: string;
@@ -44,6 +46,17 @@ function fakeGitHub({
       elapsed() >= checksDoneAt
         ? { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }
         : { __typename: "CheckRun", name: "ci", status: "IN_PROGRESS" },
+      ...(reviewerCheckConclusion
+        ? [
+            {
+              __typename: "CheckRun",
+              name: "Reviewer",
+              status: "COMPLETED",
+              conclusion: reviewerCheckConclusion,
+              detailsUrl: `https://github.com/${repo}/pull/7#pullrequestreview-1`,
+            },
+          ]
+        : []),
     ],
   });
   const answer = (cmd: string): string => {
@@ -200,6 +213,21 @@ test("external repos merge without waiting for stefan-ai-reviewer", async () => 
   const github = fakeGitHub({ repo: "someone/other", reviewDoneAt: null });
   expect((await ship(github.io, { merge: true, once: true, budgetMs: BUDGET_MS })).code).toBe(0);
   expect(merged(github.calls)).toBe(true);
+});
+
+test("a Reviewer action_required check run surfaces review threads instead of gh run view instructions", async () => {
+  const github = fakeGitHub({
+    reviewState: "CHANGES_REQUESTED",
+    reviewerCheckConclusion: "ACTION_REQUIRED",
+    unresolvedThreads: [
+      { path: "src/app.ts", line: 12, login: "stefan-ai-reviewer", body: "Null crash" },
+    ],
+  });
+  const verdict = await ship(github.io, { merge: true, once: true, budgetMs: BUDGET_MS });
+  expect(verdict.code).toBe(1);
+  expect(verdict.message).toContain("Unresolved review threads");
+  expect(verdict.message).not.toContain("gh run view");
+  expect(merged(github.calls)).toBe(false);
 });
 
 test("nonInteractiveEnv strips forced color and TTY variables so gh JSON output never contains ANSI escapes", () => {

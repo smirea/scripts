@@ -6,6 +6,7 @@ const POLL_MS = 20_000;
 const EXIT_RESERVE_MS = 2_000;
 const REVIEWED_OWNERS = new Set(["smirea", "smirea-ai"]);
 const REVIEWER_BOT = "stefan-ai-reviewer";
+const REVIEWER_CHECK_NAME = "Reviewer";
 const REVIEWER_RECEIPT = /<!-- reviewer:[a-f0-9]{64} -->/;
 
 type Check = {
@@ -264,10 +265,12 @@ export async function ship(
         );
 
       const { all, failed, pending } = checks(pr);
-      if (failed.length)
+      const ciFailed = failed.filter((check) => check.name !== REVIEWER_CHECK_NAME);
+      const reviewerFailed = failed.filter((check) => check.name === REVIEWER_CHECK_NAME);
+      if (ciFailed.length)
         exit(
           1,
-          `Failing checks:\n${failed.map((check) => `- ${check.name} ${check.url}`).join("\n")}\nRead logs with \`gh run view <run id> --log-failed\`, fix the cause, push, rerun.`,
+          `Failing checks:\n${ciFailed.map((check) => `- ${check.name} ${check.url}`).join("\n")}\nRead logs with \`gh run view <run id> --log-failed\`, fix the cause, push, rerun.`,
         );
       const { threads, latestBotReview, hasNewerHumanComment } = reviewStatus(
         owner,
@@ -285,15 +288,24 @@ export async function ship(
         ...(all.length ? [] : ["checks to start"]),
         ...pending.map((check) => check.name),
       ];
+      let waitingOnReviewer = pending.some((check) => check.name === REVIEWER_CHECK_NAME);
       if (REVIEWED_OWNERS.has(owner.toLowerCase())) {
         if (!latestBotReview) {
-          waiting.push(`${REVIEWER_BOT} review`);
+          if (reviewerFailed.length) {
+            exit(
+              1,
+              `Reviewer check failed:\n${reviewerFailed.map((check) => `- ${check.name} ${check.url}`).join("\n")}\nCheck the review run or re-trigger by pushing/commenting.`,
+            );
+          }
+          if (!waitingOnReviewer) waiting.push(`${REVIEWER_BOT} review`);
+          waitingOnReviewer = true;
         } else if (latestBotReview.state !== "APPROVED") {
           const needsAddress =
             latestBotReview.state === "CHANGES_REQUESTED" ||
             /\*\*\[P[012]\]\*\*/.test(latestBotReview.body);
           if (needsAddress && hasNewerHumanComment) {
-            waiting.push(`${REVIEWER_BOT} follow-up review`);
+            if (!waitingOnReviewer) waiting.push(`${REVIEWER_BOT} follow-up review`);
+            waitingOnReviewer = true;
           } else if (needsAddress) {
             const summary = latestBotReview.body.replace(REVIEWER_RECEIPT, "").trim();
             exit(
@@ -302,6 +314,12 @@ export async function ship(
             );
           }
         }
+      }
+      if (reviewerFailed.length && !waitingOnReviewer) {
+        exit(
+          1,
+          `Reviewer check failed:\n${reviewerFailed.map((check) => `- ${check.name} ${check.url}`).join("\n")}\nFix and push, or reply on GitHub so ${REVIEWER_BOT} can re-review.`,
+        );
       }
       if (!waiting.length && pr.mergeable === "MERGEABLE") {
         if (!merge) exit(0, `Ready to merge: ${pr.url}`);
