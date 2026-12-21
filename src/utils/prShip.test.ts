@@ -8,12 +8,22 @@ const HEAD = "abc1234def";
  * make any phase slow. Commands honor `timeoutMs` the way `run` does: they burn the timeout, then throw.
  */
 function fakeGitHub({
+  repo = "smirea/procrastimate",
   checksDoneAt = 0,
+  reviewDoneAt = 0,
+  reviewState = "APPROVED",
+  reviewBody = `claude-opus-5-5 · high\n\n<!-- reviewer:${"a".repeat(64)} -->`,
+  humanCommentAt,
   durations = {},
   mergeable = "MERGEABLE",
   unresolvedThreads = [],
 }: {
+  repo?: string;
   checksDoneAt?: number;
+  reviewDoneAt?: number | null;
+  reviewState?: string;
+  reviewBody?: string;
+  humanCommentAt?: number;
   durations?: Record<string, number>;
   mergeable?: string;
   unresolvedThreads?: { path: string; line: number | null; login: string; body: string }[];
@@ -25,7 +35,7 @@ function fakeGitHub({
   const elapsed = () => now - start;
   const pr = (): Pr => ({
     number: 7,
-    url: "https://github.com/smirea/procrastimate/pull/7",
+    url: `https://github.com/${repo}/pull/7`,
     state,
     headRefOid: HEAD,
     baseRefName: "main",
@@ -38,9 +48,31 @@ function fakeGitHub({
   });
   const answer = (cmd: string): string => {
     if (cmd === "git rev-parse HEAD") return HEAD;
-    if (cmd.startsWith("gh repo view")) return "smirea/procrastimate";
+    if (cmd.startsWith("gh repo view")) return repo;
     if (cmd.startsWith("gh pr view")) return JSON.stringify(pr());
-    if (cmd.startsWith("gh api graphql"))
+    if (cmd.startsWith("gh api graphql")) {
+      const reviews =
+        reviewDoneAt !== null && elapsed() >= reviewDoneAt
+          ? [
+              {
+                author: { login: "stefan-ai-reviewer", __typename: "Bot" },
+                state: reviewState,
+                body: reviewBody,
+                url: `https://github.com/${repo}/pull/7#pullrequestreview-1`,
+                submittedAt: new Date(start + reviewDoneAt).toISOString(),
+                commit: { oid: HEAD },
+              },
+            ]
+          : [];
+      const comments =
+        humanCommentAt !== undefined && elapsed() >= humanCommentAt
+          ? [
+              {
+                author: { login: "smirea", __typename: "User" },
+                updatedAt: new Date(start + humanCommentAt).toISOString(),
+              },
+            ]
+          : [];
       return JSON.stringify({
         data: {
           repository: {
@@ -53,18 +85,22 @@ function fakeGitHub({
                   comments: {
                     nodes: [
                       {
-                        author: { login: thread.login },
+                        author: { login: thread.login, __typename: "User" },
                         body: thread.body,
-                        url: `https://github.com/smirea/procrastimate/pull/7#discussion_r${index + 1}`,
+                        url: `https://github.com/${repo}/pull/7#discussion_r${index + 1}`,
+                        updatedAt: new Date(start).toISOString(),
                       },
                     ],
                   },
                 })),
               },
+              reviews: { nodes: reviews },
+              comments: { nodes: comments },
             },
           },
         },
       });
+    }
     if (cmd.startsWith("gh pr merge")) {
       state = "MERGED";
       return "";
@@ -128,6 +164,42 @@ test("a PR that conflicts with its base exits 2 without merging", async () => {
   const github = fakeGitHub({ mergeable: "CONFLICTING" });
   expect((await ship(github.io, { merge: true, budgetMs: BUDGET_MS })).code).toBe(2);
   expect(merged(github.calls)).toBe(false);
+});
+
+test("owned repos wait for stefan-ai-reviewer on HEAD before merging", async () => {
+  const github = fakeGitHub({ checksDoneAt: 0, reviewDoneAt: 60_000 });
+  const once = await ship(github.io, { merge: true, once: true, budgetMs: BUDGET_MS });
+  expect(once.code).toBe(3);
+  expect(merged(github.calls)).toBe(false);
+
+  const waited = await ship(github.io, { merge: true, budgetMs: BUDGET_MS });
+  expect(waited.code).toBe(0);
+  expect(merged(github.calls)).toBe(true);
+});
+
+test("unaddressed changes requested by stefan-ai-reviewer exit 1 until a human reply triggers re-review", async () => {
+  const blocked = fakeGitHub({
+    reviewState: "CHANGES_REQUESTED",
+    reviewBody: `**1 finding** · claude-opus-5-5 · high\n\n**[P1]** Simplify architecture.\n\n<!-- reviewer:${"a".repeat(64)} -->`,
+  });
+  const blockedVerdict = await ship(blocked.io, { merge: true, once: true, budgetMs: BUDGET_MS });
+  expect(blockedVerdict.code).toBe(1);
+  expect(merged(blocked.calls)).toBe(false);
+
+  const replied = fakeGitHub({
+    reviewState: "CHANGES_REQUESTED",
+    reviewBody: `**1 finding** · claude-opus-5-5 · high\n\n**[P1]** Simplify architecture.\n\n<!-- reviewer:${"a".repeat(64)} -->`,
+    humanCommentAt: 1000,
+  });
+  const repliedVerdict = await ship(replied.io, { merge: true, once: true, budgetMs: BUDGET_MS });
+  expect(repliedVerdict.code).toBe(3);
+  expect(merged(replied.calls)).toBe(false);
+});
+
+test("external repos merge without waiting for stefan-ai-reviewer", async () => {
+  const github = fakeGitHub({ repo: "someone/other", reviewDoneAt: null });
+  expect((await ship(github.io, { merge: true, once: true, budgetMs: BUDGET_MS })).code).toBe(0);
+  expect(merged(github.calls)).toBe(true);
 });
 
 test("nonInteractiveEnv strips forced color and TTY variables so gh JSON output never contains ANSI escapes", () => {

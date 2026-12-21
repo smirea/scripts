@@ -9,9 +9,9 @@ Drives the current branch's open PR to a verdict and exits with what to do next.
 A main T3 thread instead watches the PR with \`watch_pull_request\` and runs \`$0 --once --merge\` on each wake.
 Delegated children can't watch a PR, so they loop it.
   0  ready, or merged with --merge
-  1  something to fix: failing checks or unresolved review threads (printed)
+  1  something to fix: failing checks, unresolved review threads, or unaddressed changes requested (printed)
   2  conflicts with the base branch: rebase onto it, push, rerun
-  3  checks still run (at once with --once, else when the budget is spent), or a slow \`gh\` call: rerun`)
+  3  checks or GitHub review still pending (at once with --once, else when the budget is spent), or a slow \`gh\` call: rerun`)
   .option("merge", {
     type: "boolean",
     default: false,

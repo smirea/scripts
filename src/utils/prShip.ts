@@ -4,6 +4,9 @@ import { gitEnvironment } from "./worktreeCache";
 
 const POLL_MS = 20_000;
 const EXIT_RESERVE_MS = 2_000;
+const REVIEWED_OWNERS = new Set(["smirea", "smirea-ai"]);
+const REVIEWER_BOT = "stefan-ai-reviewer";
+const REVIEWER_RECEIPT = /<!-- reviewer:[a-f0-9]{64} -->/;
 
 type Check = {
   __typename: string;
@@ -107,9 +110,11 @@ function checks(pr: Pr) {
 }
 
 /**
- * Drives the current branch's open PR to a verdict. Waits for CI, checks for conflicts and unresolved GitHub review
- * threads, and merges when green. The budget is a hard stop: every command is killed when it would outlive it. With
- * `once` it never waits: an agent whose T3 PR watch does the waiting runs it on each wake.
+ * Drives the current branch's open PR to a verdict. Waits for CI and (on `smirea`/`smirea-ai` repos)
+ * `stefan-ai-reviewer` on the current commit, checks for conflicts, unresolved GitHub review threads,
+ * and unaddressed changes requested, and merges when green. The budget is a hard stop: every command
+ * is killed when it would outlive it. With `once` it never waits: an agent whose T3 PR watch does the
+ * waiting runs it on each wake.
  */
 export async function ship(
   io: Io,
@@ -147,8 +152,9 @@ export async function ship(
     }
   }
 
-  function unresolvedThreads(owner: string, repo: string, number: number) {
-    const query = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved path line comments(first:1){nodes{author{login} body url}}}}}}}`;
+  function reviewStatus(owner: string, repo: string, number: number, headRefOid: string) {
+    const query = `query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved path line comments(first:100){nodes{author{login __typename} body url updatedAt}}}} reviews(last:100){nodes{author{login __typename} state body url submittedAt commit{oid}}} comments(last:50){nodes{author{login __typename} updatedAt}}}}}`;
+    type Author = { login: string; __typename?: string } | null;
     const data = parseJson<{
       data: {
         repository: {
@@ -158,8 +164,23 @@ export async function ship(
                 isResolved: boolean;
                 path: string;
                 line: number | null;
-                comments: { nodes: { author: { login: string }; body: string; url: string }[] };
+                comments: {
+                  nodes: { author: Author; body: string; url: string; updatedAt?: string }[];
+                };
               }[];
+            };
+            reviews?: {
+              nodes: {
+                author: Author;
+                state: string;
+                body: string;
+                url: string;
+                submittedAt: string;
+                commit: { oid: string } | null;
+              }[];
+            };
+            comments?: {
+              nodes: { author: Author; updatedAt: string }[];
             };
           };
         };
@@ -179,12 +200,42 @@ export async function ship(
       ]),
       "`gh api graphql`",
     );
-    return data.data.repository.pullRequest.reviewThreads.nodes
+    const prData = data.data.repository.pullRequest;
+    const threads = prData.reviewThreads.nodes
       .filter((thread) => !thread.isResolved)
       .map((thread) => {
         const comment = thread.comments.nodes[0]!;
-        return `- ${thread.path}:${thread.line ?? "?"} (${comment.author.login}) ${comment.body.split("\n")[0]!.slice(0, 200)}\n  ${comment.url}`;
+        return `- ${thread.path}:${thread.line ?? "?"} (${comment.author?.login ?? "unknown"}) ${comment.body.split("\n")[0]!.slice(0, 200)}\n  ${comment.url}`;
       });
+    const reviews = prData.reviews?.nodes ?? [];
+    const botReviews = reviews
+      .filter(
+        (review) =>
+          review.commit?.oid === headRefOid &&
+          (review.author?.login.toLowerCase() === REVIEWER_BOT ||
+            REVIEWER_RECEIPT.test(review.body)),
+      )
+      .sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
+    const latestBotReview = botReviews.at(-1);
+
+    const isHuman = (author: Author) =>
+      !!author && author.__typename !== "Bot" && author.login.toLowerCase() !== REVIEWER_BOT;
+    const humanTimestamps: string[] = [];
+    for (const comment of prData.comments?.nodes ?? []) {
+      if (isHuman(comment.author)) humanTimestamps.push(comment.updatedAt);
+    }
+    for (const thread of prData.reviewThreads.nodes) {
+      for (const comment of thread.comments.nodes) {
+        if (isHuman(comment.author) && comment.updatedAt) humanTimestamps.push(comment.updatedAt);
+      }
+    }
+    for (const review of reviews) {
+      if (isHuman(review.author) && review.body.trim()) humanTimestamps.push(review.submittedAt);
+    }
+    const hasNewerHumanComment =
+      !!latestBotReview && humanTimestamps.some((ts) => ts > latestBotReview.submittedAt);
+
+    return { threads, latestBotReview, hasNewerHumanComment };
   }
 
   try {
@@ -218,7 +269,12 @@ export async function ship(
           1,
           `Failing checks:\n${failed.map((check) => `- ${check.name} ${check.url}`).join("\n")}\nRead logs with \`gh run view <run id> --log-failed\`, fix the cause, push, rerun.`,
         );
-      const threads = unresolvedThreads(owner, repo, pr.number);
+      const { threads, latestBotReview, hasNewerHumanComment } = reviewStatus(
+        owner,
+        repo,
+        pr.number,
+        pr.headRefOid,
+      );
       if (threads.length)
         exit(
           1,
@@ -229,6 +285,24 @@ export async function ship(
         ...(all.length ? [] : ["checks to start"]),
         ...pending.map((check) => check.name),
       ];
+      if (REVIEWED_OWNERS.has(owner.toLowerCase())) {
+        if (!latestBotReview) {
+          waiting.push(`${REVIEWER_BOT} review`);
+        } else if (latestBotReview.state !== "APPROVED") {
+          const needsAddress =
+            latestBotReview.state === "CHANGES_REQUESTED" ||
+            /\*\*\[P[012]\]\*\*/.test(latestBotReview.body);
+          if (needsAddress && hasNewerHumanComment) {
+            waiting.push(`${REVIEWER_BOT} follow-up review`);
+          } else if (needsAddress) {
+            const summary = latestBotReview.body.replace(REVIEWER_RECEIPT, "").trim();
+            exit(
+              1,
+              `Unaddressed ${REVIEWER_BOT} review (${latestBotReview.url}):\n${summary}\nFix and push, or reply on GitHub with evidence so ${REVIEWER_BOT} can re-review and approve.`,
+            );
+          }
+        }
+      }
       if (!waiting.length && pr.mergeable === "MERGEABLE") {
         if (!merge) exit(0, `Ready to merge: ${pr.url}`);
         gh(["pr", "merge", String(pr.number), "--merge"]);
