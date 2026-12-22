@@ -148,8 +148,13 @@ export function remove(device: Device) {
     run(["xcrun", "simctl", "delete", udid], { allowFail: true });
 }
 
-/** The worktree's simulator, created on the newest iOS runtime as its newest iPhone Pro when missing. */
-export async function ensure({ root: worktree, linked }: Checkout, n?: number, dryRun = false) {
+/** The worktree's simulator, created on the newest iOS runtime as the asked model or its newest iPhone Pro when missing. */
+export async function ensure(
+  { root: worktree, linked }: Checkout,
+  n?: number,
+  dryRun = false,
+  model?: string,
+) {
   const all = devices();
   const takenByOther = (device: Device) => {
     const claimed = owner(device)?.worktree;
@@ -173,7 +178,7 @@ export async function ensure({ root: worktree, linked }: Checkout, n?: number, d
     return existing?.udid;
   }
 
-  const device = existing ?? createSimulator(name);
+  const device = existing ?? createSimulator(name, model);
   // The main checkout never claims, so gc leaves the owner's own simulators alone.
   if (linked) claim(device, worktree);
   if (firstBoot) {
@@ -183,7 +188,7 @@ export async function ensure({ root: worktree, linked }: Checkout, n?: number, d
   return device.udid;
 }
 
-function createSimulator(name: string): Device {
+function createSimulator(name: string, model?: string): Device {
   if (!hasSimctl())
     throw new Error(
       "This Mac has no Xcode, so it cannot create an iOS simulator. Install Xcode and run `sudo xcode-select -s /Applications/Xcode.app`, or run this on a Mac that has it.",
@@ -213,7 +218,13 @@ function createSimulator(name: string): Device {
     .filter((entry) => entry.model)
     .sort((a, b) => a.model - b.model)
     .at(-1)?.type;
-  const type = pro ?? runtime.supportedDeviceTypes.find((type) => type.name.startsWith("iPhone"));
+  const asked = model && runtime.supportedDeviceTypes.find((type) => type.name === model);
+  if (model && !asked)
+    throw new Error(
+      `iOS ${runtime.version} has no "${model}". It has: ${runtime.supportedDeviceTypes.map((type) => type.name).join(", ")}.`,
+    );
+  const type =
+    asked || pro || runtime.supportedDeviceTypes.find((type) => type.name.startsWith("iPhone"));
   if (!type) throw new Error(`The ${runtime.identifier} runtime has no iPhone device type.`);
   const udid = simctl("create", name, type.identifier, runtime.identifier);
   console.error(`Created simulator ${name} (${type.name}, iOS ${runtime.version}).`);

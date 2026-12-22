@@ -39,9 +39,14 @@ await createScript("agent-simulator")
     (y) =>
       y
         .positional("n", { type: "number", describe: "an extra simulator, named <worktree>-<n>" })
+        .option("model", {
+          type: "string",
+          describe:
+            'device to create when missing, such as "iPhone Duo"; the newest iPhone Pro by default',
+        })
         .option("dry-run", { type: "boolean", default: false }),
     async (argv) => {
-      const udid = await ensure(here(), argv.n, argv.dryRun);
+      const udid = await ensure(here(), argv.n, argv.dryRun, argv.model);
       if (udid) console.log(udid);
     },
   )
