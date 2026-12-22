@@ -167,11 +167,9 @@ function workflowEnv(network: { apiPort: number; clientPort: number; apiUrl?: st
 function scaffoldGithub(
   args: ScaffoldArgs,
   branch: string,
-  hasBunScaffold: boolean,
   hasClientServer: boolean,
   clientServerNetwork?: { apiPort: number; clientPort: number },
 ) {
-  const hasSwift = args.type === "swift" || args.type === "monorepo-swift";
   const template = (file: string) => fs.readFileSync(assetFilePath("github/" + file), "utf8");
   const indent = (content: string, spaces: number) =>
     content
@@ -181,25 +179,11 @@ function scaffoldGithub(
   disk.createDir(".github/workflows");
   disk.copyFile({ from: assetFilePath("github/CI.md"), to: ".github/CI.md" });
   disk.copyFile({ from: assetFilePath("github/dependabot.yml"), to: ".github/dependabot.yml" });
-  if (hasSwift) {
-    disk.createDir(".github/scripts");
-    for (const file of ["changes.ts", "swift.ts"]) {
-      disk.copyFile({ from: assetFilePath("github/" + file), to: ".github/scripts/" + file });
-    }
-  }
-  // Only the Swift jobs wait for change detection: it picks their macOS runner. The Bun jobs take seconds, so they
-  // start at once and always run.
-  const workflow =
-    template("ci.yml") +
-    [...(hasBunScaffold ? ["bun.yml"] : []), ...(hasSwift ? ["changes.yml", "swift.yml"] : [])]
-      .map((file) => indent(template(file), 2))
-      .join("\n");
+  const workflow = template("ci.yml") + indent(template("bun.yml"), 2);
   disk.writeFile(
     ".github/workflows/ci.yml",
     workflow
       .replaceAll("__BRANCH__", JSON.stringify(branch))
-      .replaceAll("__TYPE__", args.type)
-      .replaceAll("__SWIFT_DIRECTORY__", args.type === "monorepo-swift" ? "apps/ios" : ".")
       .replaceAll(
         "# __ENV__\n",
         hasClientServer
@@ -207,10 +191,6 @@ function scaffoldGithub(
           : args.type === "svelte-library"
             ? `env:\n  WEB_PORT: ${clientServerNetwork!.clientPort}\n\n`
             : "",
-      )
-      .replaceAll(
-        "      # __SWIFT_ENV__",
-        args.type === "monorepo-swift" ? indent(template("swift-env.yml"), 6) : "",
       ),
   );
   disk.writeFile(".bun-version", Bun.version + "\n");
@@ -519,7 +499,6 @@ function scaffoldApp(args: ScaffoldArgs) {
   const hasClientServer = args.type === "client-server" || args.type === "monorepo-swift";
   const hasWeb = hasClientServer || args.type === "svelte-library";
   const hasBunScaffold = args.type !== "swift" && args.type !== "empty";
-  const hasCi = args.type !== "empty";
   resolveSwiftTargets(args);
 
   const dependencies: string[] = ["es-toolkit"];
@@ -570,7 +549,9 @@ function scaffoldApp(args: ScaffoldArgs) {
     console.log(
       `[dry-run] Would ${overwriteExistingRepo ? "replace and scaffold" : "scaffold"} ${root}`,
     );
-    console.log(`[dry-run] Type: ${args.type}, branch: ${branch}, CI: ${hasCi ? "yes" : "no"}`);
+    console.log(
+      `[dry-run] Type: ${args.type}, branch: ${branch}, CI: ${hasBunScaffold ? "yes" : "no"}`,
+    );
     if (clientServerNetwork) {
       const host = clientServerNetwork.clientHost
         ? `https://${clientServerNetwork.clientHost} -> ${clientServerNetwork.clientPort}${clientServerNetwork.needsAliasSetup ? ` (would run mpm alias set ${clientServerNetwork.aliasName} ${clientServerNetwork.clientPort})` : " (reuse existing mpm alias)"}`
@@ -907,11 +888,17 @@ function scaffoldApp(args: ScaffoldArgs) {
         fs.readFileSync(assetFilePath("AGENTS.checks.md"), "utf8"),
     );
   }
-  writeReadme(args, hasCi, clientServerNetwork);
+  writeReadme(args, hasBunScaffold, clientServerNetwork);
   if (hasBunScaffold) {
     scaffoldTooling();
   }
-  if (hasCi) scaffoldGithub(args, branch, hasBunScaffold, hasClientServer, clientServerNetwork);
+  // CI never needs a Mac: it runs the Bun checks only, so a Swift app without them gets no CI workflow.
+  if (hasBunScaffold) scaffoldGithub(args, branch, hasClientServer, clientServerNetwork);
+  else if (plan) {
+    disk.createDir(".github/workflows");
+    disk.writeFile(".github/CI.md", "# Release\n");
+    disk.copyFile({ from: assetFilePath("github/dependabot.yml"), to: ".github/dependabot.yml" });
+  }
   if (plan) {
     const productionNetwork = clientServerNetwork && {
       ...clientServerNetwork,
