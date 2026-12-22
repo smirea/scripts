@@ -24,9 +24,13 @@ Tagged mail stays out of this archive.
 The envelope sender must match the single From mailbox. Cloudflare's first
 Authentication-Results field must report a DMARC pass. If the domain has no policy
 (`dmarc=none`), require both a DKIM pass for the exact From domain and an SPF pass
-for the envelope mailbox. SpeakEasy checks that the sender is a member's account
-email in the destination workspace and rejects direct messages. Each email can carry
-up to ten files and total 8 MiB including MIME encoding.
+for the envelope mailbox. Gmail automatic forwarding (`<member>+caf_=<target>@<domain>`
+with a Cloudflare SPF pass for that envelope mailbox) and DMARC-authenticated
+`forwarding-noreply@google.com` confirmation notices are also routed under the
+forwarding member's account while preserving the original `From` sender. SpeakEasy
+checks that the sender is a member's account email in the destination workspace and
+rejects direct messages. Each email can carry up to ten files and total 8 MiB
+including MIME encoding.
 
 Deploy the `chat` Worker with its `ChannelEmail` entrypoint before deploying this
 Worker. The `CHAT` service binding is private. If delivery fails, the Worker replies

@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { authenticatedAddress } from "./src/sender";
+import {
+  authenticatedAddress,
+  authenticatedForwarder,
+  gmailForwardingRequester,
+} from "./src/sender";
 
 const address = "Alex@example.org";
 const result = (value: string) => ({
@@ -42,4 +46,52 @@ test("a domain without DMARC needs both aligned DKIM and SPF for the exact envel
   ]) {
     expect(authenticatedAddress([result(mismatch)], address, address)).toBeNull();
   }
+});
+
+test("Gmail auto-forwarding authenticates the forwarding mailbox from a passing SPF caf envelope", () => {
+  const envelope = "steven.mirea+caf_=speakeasy+zindi+inbox=stf.lol@gmail.com";
+  const quoted = result(
+    `mx.cloudflare.net; dkim=pass header.d=vendor.example; dmarc=pass header.from=vendor.example; spf=pass (mx.cloudflare.net: permitted) smtp.mailfrom="${envelope}"`,
+  );
+  const unquoted = result(`mx.cloudflare.net; spf=pass smtp.mailfrom=${envelope}`);
+  expect(authenticatedForwarder([quoted], envelope)).toBe("steven.mirea@gmail.com");
+  expect(authenticatedForwarder([unquoted], envelope)).toBe("steven.mirea@gmail.com");
+
+  for (const bad of [
+    result(`mx.cloudflare.net; spf=fail smtp.mailfrom="${envelope}"`),
+    result(`mx.cloudflare.net; spf=pass smtp.helo="${envelope}"`),
+    result(`upstream.example; spf=pass smtp.mailfrom="${envelope}"`),
+    result('mx.cloudflare.net; spf=pass smtp.mailfrom="other+caf_=x=stf.lol@gmail.com"'),
+  ]) {
+    expect(authenticatedForwarder([bad, quoted], envelope)).toBeNull();
+  }
+  expect(authenticatedForwarder([quoted], "steven.mirea@gmail.com")).toBeNull();
+});
+
+test("Gmail forwarding confirmation extracts the requesting account while ignoring Google and destination addresses", () => {
+  const recipient = "speakeasy+zindi+inbox@stf.lol";
+  expect(
+    gmailForwardingRequester(
+      "Gmail Forwarding Confirmation - Receive Mail from Steven.Mirea@gmail.com",
+      "steven.mirea@gmail.com has requested to automatically forward mail to speakeasy+zindi+inbox@stf.lol.",
+      undefined,
+      recipient,
+    ),
+  ).toBe("steven.mirea@gmail.com");
+  expect(
+    gmailForwardingRequester(
+      "Gmail Forwarding Confirmation",
+      "From forwarding-noreply@google.com to speakeasy+zindi+inbox@stf.lol on behalf of me@stefanmirea.com.",
+      undefined,
+      recipient,
+    ),
+  ).toBe("me@stefanmirea.com");
+  expect(
+    gmailForwardingRequester(
+      "Gmail Forwarding Confirmation",
+      "Only speakeasy+zindi+inbox@stf.lol and forwarding-noreply@google.com appear here.",
+      undefined,
+      recipient,
+    ),
+  ).toBeNull();
 });

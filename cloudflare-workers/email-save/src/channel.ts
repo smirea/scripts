@@ -1,6 +1,6 @@
 import { EmailMessage } from "cloudflare:email";
 import PostalMime, { addressParser, type Address, type Email } from "postal-mime";
-import { authenticatedAddress } from "./sender";
+import { authenticatedAddress, authenticatedForwarder, gmailForwardingRequester } from "./sender";
 
 function addresses(list: Address[] = []): string {
   return list
@@ -11,13 +11,22 @@ function addresses(list: Address[] = []): string {
     .join(", ");
 }
 
+function formatSender(from: Address | undefined): string | undefined {
+  const formatted = addresses(from ? [from] : []).trim();
+  if (formatted && formatted.length <= 320) return formatted;
+  const fallback = from?.address?.trim().slice(0, 320);
+  return fallback || undefined;
+}
+
 const unavailable = "SpeakEasy could not confirm delivery. Please try again later.";
+const gmailForwardingNotice = "forwarding-noreply@google.com";
 
 async function decline(message: ForwardableEmailMessage, email: Email, reason: string) {
   const reference = email.messageId;
   if (
     !reference ||
     !/^<[^<>\s]+>$/.test(reference) ||
+    message.from.toLowerCase() === gmailForwardingNotice ||
     email.headers.some(
       ({ key, value }) =>
         (key === "auto-submitted" && !/^no$/i.test(value)) ||
@@ -95,13 +104,36 @@ export async function deliverChannel(
     : "SpeakEasy could not read this email. Please resend it in plain text.";
   if (!email) return message.setReject(error);
   const from = email.headers.filter((h) => h.key === "from");
-  const sender =
-    from.length === 1 &&
-    addressParser(from[0]!.value).length === 1 &&
-    authenticatedAddress(email.headers, email.from?.address, message.from);
+  const singleFrom =
+    from.length === 1 && addressParser(from[0]!.value).length === 1
+      ? email.from?.address
+      : undefined;
+  const direct = authenticatedAddress(email.headers, singleFrom, message.from);
+  const isGmailConfirmation = direct?.toLowerCase() === gmailForwardingNotice;
+
+  let sender: string | null = null;
+  let originalFrom: string | undefined;
+  let confirmForwarding = false;
+
+  if (isGmailConfirmation) {
+    if (!parsed || !raw) return message.setReject(error);
+    sender = gmailForwardingRequester(email.subject, email.text, email.html, recipient);
+    if (!sender) return message.setReject("Could not identify the forwarding Gmail account.");
+    originalFrom = formatSender(email.from) ?? direct;
+    confirmForwarding = true;
+  } else if (direct) {
+    sender = direct;
+  } else {
+    const forwarder = authenticatedForwarder(email.headers, message.from);
+    if (forwarder) {
+      sender = forwarder;
+      originalFrom = formatSender(email.from) ?? forwarder;
+    }
+  }
+
   if (!sender)
     return message.setReject(
-      "Sender authentication failed. Use matching From and envelope addresses with DMARC, or aligned DKIM and SPF if the domain has no DMARC policy.",
+      "Sender authentication failed. Use matching From and envelope addresses with DMARC, aligned DKIM and SPF if the domain has no DMARC policy, or Gmail auto-forwarding from your SpeakEasy account.",
     );
   if (!parsed || !raw) return decline(message, email, error);
   if (email.attachments.length > 10)
@@ -123,6 +155,8 @@ export async function deliverChannel(
       "email",
       JSON.stringify({
         sender,
+        ...(originalFrom && { from: originalFrom }),
+        ...(confirmForwarding && { confirmForwarding: true }),
         recipient,
         id,
         subject: email.subject?.trim() || "(No subject)",
