@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Archives the Release app and uploads it to App Store Connect (TestFlight) with the team's App Store Connect API key.
-# Usage: ./scripts/archive [--export-only]
+# Usage: ./__SWIFT_PREFIX__scripts/archive [--export-only]
 # Needs ASC_KEY_ID, ASC_ISSUER_ID and ASC_PRIVATE_KEY_B64 (AuthKey_<id>.p8, base64 on one line). On this Mac:
-#   env-manager run --env prod --only ASC_KEY_ID,ASC_ISSUER_ID,ASC_PRIVATE_KEY_B64 -- ./scripts/archive
+#   env-manager run --env prod --only ASC_KEY_ID,ASC_ISSUER_ID,ASC_PRIVATE_KEY_B64 -- ./__SWIFT_PREFIX__scripts/archive
 # BUILD_NUMBER overrides the build number, which defaults to the current UTC time as year.MMdd.HHmmss: always higher,
 # and within CFBundleVersion's three period-separated integers with a first integer of at most four digits.
 set -euo pipefail
@@ -95,5 +95,5 @@ if [ "$destination" = upload ]; then
     [ -z "${GITHUB_OUTPUT:-}" ] || echo "build-number=$build_number" >> "$GITHUB_OUTPUT"
     echo "Uploaded build $build_number. It shows in TestFlight once App Store Connect finishes processing."
 else
-    echo "Exported $out/export/App.ipa (build $build_number)"
+    echo "Exported $(ls "$out"/export/*.ipa) (build $build_number)"
 fi

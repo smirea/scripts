@@ -203,6 +203,8 @@ export function testflightBuildSettings(plan: ActionPlan | undefined) {
 
 export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?: string }) {
   const branch = JSON.stringify(plan.branch);
+  const swiftDirectory = plan.testflight?.swiftDirectory ?? ".";
+  const swiftPrefix = swiftDirectory === "." ? "" : `${swiftDirectory}/`;
   const fill = (content: string) =>
     content
       .replaceAll("__BRANCH__", branch)
@@ -211,6 +213,7 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
       .replaceAll("__PACKAGE_DIR__", plan.npm?.directory ?? ".")
       .replaceAll("__DOMAIN__", plan.cloudflare?.domain ?? "")
       .replaceAll("__BUNDLE_ID__", plan.testflight?.bundleId ?? "")
+      .replaceAll("__SWIFT_PREFIX__", swiftPrefix)
       .replaceAll("__APP_NAME__", plan.displayName);
   const ci = ".github/workflows/ci.yml";
   const svelteLibrary = plan.type === "svelte-library";
@@ -357,12 +360,12 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
   }
 
   if (plan.testflight) {
-    const directory = plan.testflight.swiftDirectory;
-    const prefix = directory === "." ? "" : `${directory}/`;
+    const directory = swiftDirectory;
+    const prefix = swiftPrefix;
     disk.createDir(`${prefix}scripts`);
     disk.writeFile(
       `${prefix}scripts/archive`,
-      template("testflight/archive").replaceAll("__TEAM_ID__", appleTeamId),
+      fill(template("testflight/archive")).replaceAll("__TEAM_ID__", appleTeamId),
     );
     fs.chmodSync(disk.getAbsolutePath(`${prefix}scripts/archive`), 0o755);
     disk.copyDir({
@@ -387,7 +390,6 @@ export function scaffoldGithubActions(plan: ActionPlan, options: { workflowEnv?:
         .replaceAll("      - __PATHS__", paths.map((p) => `      - ${p}`).join("\n"))
         .replaceAll("__PATHS_PATTERN__", pattern)
         .replaceAll("__SWIFT_DIRECTORY__", directory)
-        .replaceAll("__SWIFT_PREFIX__", prefix)
         .replaceAll("# __ENV__\n", options.workflowEnv ? options.workflowEnv + "\n\n" : ""),
     );
     docs("testflight");

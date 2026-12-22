@@ -152,7 +152,10 @@
                 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
                 MARKETING_VERSION = 1.0;
                 PRODUCT_BUNDLE_IDENTIFIER = __BUNDLE_ID__;
-                PRODUCT_NAME = "$(TARGET_NAME)";
+                /* System prompts, such as the one before sign-in, show the product name. Scripts keep finding App.app. */
+                PRODUCT_NAME = __APP_NAME__;
+                PRODUCT_MODULE_NAME = App;
+                WRAPPER_NAME = App.app;
                 TARGETED_DEVICE_FAMILY = "1,2";
             };
             name = Debug;
@@ -174,7 +177,10 @@
                 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
                 MARKETING_VERSION = 1.0;
                 PRODUCT_BUNDLE_IDENTIFIER = __BUNDLE_ID__;
-                PRODUCT_NAME = "$(TARGET_NAME)";
+                /* System prompts, such as the one before sign-in, show the product name. Scripts keep finding App.app. */
+                PRODUCT_NAME = __APP_NAME__;
+                PRODUCT_MODULE_NAME = App;
+                WRAPPER_NAME = App.app;
                 TARGETED_DEVICE_FAMILY = "1,2";
             };
             name = Release;

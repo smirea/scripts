@@ -29,6 +29,13 @@
 - To add a target later, use Xcode's File > New > Target and embed it in `App` (or in `Watch` for a watch extension), which Xcode's templates do. Point its synchronized folder at `Sources/<Target>`, and link `Core` if it needs it. Bundle ids extend the app's: `<app>.widgets`, `<app>.watchkitapp`, `<app>.watchkitapp.widgets`.
 - Sharing data between the app and an extension needs an App Group in each target's entitlements (`Config/<Target>.entitlements`). For offline ProcrastiMate feedback (`smirea/feedback-engine`), add `group.com.stefan.shared` to `Config/App.entitlements` only (never widgets or watch extensions). Simulator builds need ad-hoc signing (`CODE_SIGN_IDENTITY=-`, not `CODE_SIGNING_ALLOWED=NO`) to embed entitlements; without it, entitlements apply only to device builds and TestFlight.
 
+# iPhone Duo
+
+- Duo's cover, and its inner display held wide, have a system side bar. Image buttons from the toolbar move into it: `.topBarTrailing` and `.primaryAction` at the top, `.bottomBar` at the bottom. Put a screen's main actions there instead of floating them over the content. A custom label view stays in the top bar.
+- Read the bar with `UITraitCollection.verticalBarEdge`. It belongs to the rightmost pane, and is absent on the inner display held upright and in sheets over the inner display.
+- Beside the keyboard the bar fits three buttons, and two with the cover on its side, before the rest fold into "…". `visibilityPriority` doesn't free a place, because "…" takes one, so hide what matters less while typing.
+- Check a layout with `agent-device fold closed` and `fold open`, each upright and sideways (`agent-device orientation`).
+
 # Logic and tests
 
 - `Sources/Core` is a library with no UI or device framework imports (SwiftUI, UIKit, HealthKit, WidgetKit, ActivityKit). Logic with rules worth testing lives there, with `public` on what the app uses, and `Sources/App` reads it through `import Core`. A logic type that needs a color, an icon, or a view gets it from an extension in `Sources/App`.

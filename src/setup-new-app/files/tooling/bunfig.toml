@@ -1,2 +1,4 @@
 [test]
 preload = ["./scripts/test-timezone.ts", "./scripts/test-guard.ts"]
+# Xcode checks whole package repositories out here, tests included.
+pathIgnorePatterns = ["**/DerivedData/**"]
