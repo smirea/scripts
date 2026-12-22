@@ -106,7 +106,7 @@ export const SCRIPT_COMMANDS = [
   {
     name: "airbnb",
     source: "airbnb.ts",
-    description: "stay search, reservations and wishlists",
+    description: "stay search, quotes, reservations and wishlists",
   },
   {
     name: "bgstats",

@@ -8,6 +8,9 @@ import path from "node:path";
 import { cachedJson, latestChunk, REFRESH_OPTION, startRawCache } from "./src/utils/rawCache";
 
 const ORIGIN = "https://www.airbnb.com";
+// Airbnb's US domain hides taxes in search cards; airbnb.ca with currency=USD returns the exact
+// checkout-matching all-in total and itemized tax breakdown in English USD.
+const SEARCH_ORIGIN = "https://www.airbnb.ca";
 const QUERIES = {
   WishlistIndexPageQuery: "b8b421d802c399b55fb6ac1111014807a454184ad38f198365beb7836c018c18",
   WishlistDetailPageDataQuery: "5f6b671df39f7e5c9ffc249e202d303d71ae50ed46992749740e465c9890801a",
@@ -53,89 +56,156 @@ if (import.meta.main) {
         console.log(await wishlists(await createClient(args.refreshSession), args.id));
       },
     )
-    .demandCommand(1, "Choose search, reservations or wishlists.")
+    .demandCommand(1, "Choose search, quote, reservations or wishlists.")
     .parseAsync();
 }
 
-// The Travellers VM registers only this command and has no account credentials.
+// The Travellers VM registers only these signed-out commands and has no account credentials.
 export function searchCli() {
-  return createScript("airbnb").command(
-    "search <destination>",
-    "Find stays without signing in. Omit both dates for suggested dates.",
-    (command) =>
-      command
-        .positional("destination", {
-          type: "string",
-          demandOption: true,
-          describe: "City, neighborhood or region",
-        })
-        .option("checkin", { type: "string", describe: "Arrival (YYYY-MM-DD)" })
-        .option("checkout", { type: "string", describe: "Departure (YYYY-MM-DD)" })
-        .option("adults", { type: "number", default: 1, describe: "Adult guests" })
-        .option("bedrooms", { type: "number", describe: "Minimum bedrooms" })
-        .option("beds", { type: "number", describe: "Minimum beds" })
-        .option("entire-home", { type: "boolean", describe: "Only entire homes" })
-        .option("max-price", {
-          type: "number",
-          describe: "Airbnb nightly price cap in USD (results show stay totals)",
-        })
-        .option("limit", {
-          type: "number",
-          describe: "Maximum matches, fetching more pages if needed (default: first page)",
-        })
-        .option("json", {
-          type: "boolean",
-          describe: "Return structured listings with approximate coordinates",
-        })
-        .option("refresh", REFRESH_OPTION),
-    async (args) => {
-      const destination = args.destination.trim();
-      if (!destination) throw new Error('Enter a destination, e.g. airbnb search "Mexico City".');
-      const { checkin, checkout, adults, bedrooms, beds, maxPrice, limit } = args;
-      const url = new URL("/s/homes", ORIGIN);
-      url.searchParams.set("query", destination);
-      url.searchParams.set("currency", "USD");
-      if (checkin !== undefined || checkout !== undefined) {
-        if (!validDate(checkin) || !validDate(checkout) || checkout <= checkin)
-          throw new Error("Provide both --checkin and a later --checkout as YYYY-MM-DD.");
-        url.searchParams.set("checkin", checkin);
-        url.searchParams.set("checkout", checkout);
-      }
-      for (const [flag, key, value] of [
-        ["adults", "adults", adults],
-        ["bedrooms", "min_bedrooms", bedrooms],
-        ["beds", "min_beds", beds],
-        ["max-price", "price_max", maxPrice],
-        ["limit", "", limit],
-      ] as const) {
-        if (value === undefined) continue;
-        if (!Number.isSafeInteger(value) || value < 1)
-          throw new Error(`Use a positive whole number for --${flag}.`);
-        if (key) url.searchParams.set(key, String(value));
-      }
-      if (args.entireHome) url.searchParams.set("room_types[]", "Entire home/apt");
-      startRawCache(args);
-      const matches = await searchStays(url, limit);
-      if (args.json) return console.log(JSON.stringify(matches));
-      console.log(
-        `[Airbnb · ${md(destination)}](${url}) · ${adults} adult${adults === 1 ? "" : "s"} · ${checkin ? `${checkin} → ${checkout}` : "suggested dates"} · USD\n`,
-      );
-      if (!matches.length) console.log("No matching stays. Try different dates or fewer filters.");
-      for (const stay of matches) {
-        const summary = [
-          stay.location,
-          !checkin && stay.checkin && `${stay.checkin} → ${stay.checkout}`,
-          stay.price,
-          stay.rating,
-          stay.details,
-          stay.cancellation,
-        ];
+  return createScript("airbnb")
+    .command(
+      "search <destination>",
+      "Find stays without signing in, with all-in totals and tax breakdowns. Omit both dates for suggested dates.",
+      (command) =>
+        command
+          .positional("destination", {
+            type: "string",
+            demandOption: true,
+            describe: "City, neighborhood or region",
+          })
+          .option("checkin", { type: "string", describe: "Arrival (YYYY-MM-DD)" })
+          .option("checkout", { type: "string", describe: "Departure (YYYY-MM-DD)" })
+          .option("adults", { type: "number", default: 1, describe: "Adult guests" })
+          .option("bedrooms", { type: "number", describe: "Minimum bedrooms" })
+          .option("beds", { type: "number", describe: "Minimum beds" })
+          .option("entire-home", { type: "boolean", describe: "Only entire homes" })
+          .option("max-price", {
+            type: "number",
+            describe:
+              "Airbnb nightly pre-tax price cap in USD (results show all-in totals with taxes)",
+          })
+          .option("limit", {
+            type: "number",
+            describe: "Maximum matches, fetching more pages if needed (default: first page)",
+          })
+          .option("json", {
+            type: "boolean",
+            describe:
+              "Return structured listings with pricing breakdowns and approximate coordinates",
+          })
+          .option("refresh", REFRESH_OPTION),
+      async (args) => {
+        const destination = args.destination.trim();
+        if (!destination) throw new Error('Enter a destination, e.g. airbnb search "Mexico City".');
+        const { checkin, checkout, adults, bedrooms, beds, maxPrice, limit } = args;
+        const url = new URL("/s/homes", ORIGIN);
+        url.searchParams.set("query", destination);
+        url.searchParams.set("currency", "USD");
+        if (checkin !== undefined || checkout !== undefined) {
+          if (!validDate(checkin) || !validDate(checkout) || checkout <= checkin)
+            throw new Error("Provide both --checkin and a later --checkout as YYYY-MM-DD.");
+          url.searchParams.set("checkin", checkin);
+          url.searchParams.set("checkout", checkout);
+        }
+        for (const [flag, key, value] of [
+          ["adults", "adults", adults],
+          ["bedrooms", "min_bedrooms", bedrooms],
+          ["beds", "min_beds", beds],
+          ["max-price", "price_max", maxPrice],
+          ["limit", "", limit],
+        ] as const) {
+          if (value === undefined) continue;
+          if (!Number.isSafeInteger(value) || value < 1)
+            throw new Error(`Use a positive whole number for --${flag}.`);
+          if (key) url.searchParams.set(key, String(value));
+        }
+        if (args.entireHome) url.searchParams.set("room_types[]", "Entire home/apt");
+        startRawCache(args);
+        const matches = await searchStays(url, limit);
+        if (args.json) return console.log(JSON.stringify(matches));
         console.log(
-          `- [${md(stay.name)}](${stay.url}) · ${summary.filter(Boolean).map(md).join(" · ")}`,
+          `[Airbnb · ${md(destination)}](${url}) · ${adults} adult${adults === 1 ? "" : "s"} · ${checkin ? `${checkin} → ${checkout}` : "suggested dates"} · USD (all-in with taxes)\n`,
         );
-      }
-    },
-  );
+        if (!matches.length)
+          console.log("No matching stays. Try different dates or fewer filters.");
+        for (const stay of matches) {
+          const summary = [
+            stay.location,
+            !checkin && stay.checkin && `${stay.checkin} → ${stay.checkout}`,
+            stay.price,
+            stay.rating,
+            stay.details,
+            stay.cancellation,
+          ];
+          console.log(
+            `- [${md(stay.name)}](${stay.url}) · ${summary.filter(Boolean).map(md).join(" · ")}`,
+          );
+        }
+      },
+    )
+    .command(
+      "quote <listing>",
+      "Get the exact checkout price breakdown (taxes, fees, due at property, cancellation tiers) without signing in.",
+      (command) =>
+        command
+          .positional("listing", {
+            type: "string",
+            demandOption: true,
+            describe: "Numeric Airbnb listing ID or listing/book URL",
+          })
+          .option("checkin", {
+            type: "string",
+            describe: "Arrival (YYYY-MM-DD); optional if already in the listing URL",
+          })
+          .option("checkout", {
+            type: "string",
+            describe: "Departure (YYYY-MM-DD); optional if already in the listing URL",
+          })
+          .option("adults", { type: "number", describe: "Adult guests (default: URL value or 1)" })
+          .option("children", { type: "number", describe: "Child guests ages 2–12 (default: 0)" })
+          .option("infants", { type: "number", describe: "Infants under 2 (default: 0)" })
+          .option("pets", { type: "number", describe: "Pets (default: 0)" })
+          .option("json", {
+            type: "boolean",
+            describe: "Return structured checkout quote JSON",
+          })
+          .option("refresh", REFRESH_OPTION),
+      async (args) => {
+        const target = parseListingTarget(args.listing);
+        const checkin = args.checkin ?? target.checkin;
+        const checkout = args.checkout ?? target.checkout;
+        if (!validDate(checkin) || !validDate(checkout) || checkout <= checkin)
+          throw new Error(
+            "Provide both --checkin and a later --checkout as YYYY-MM-DD (or pass an Airbnb listing URL with check_in and check_out).",
+          );
+        const adults = args.adults ?? target.adults ?? 1;
+        const children = args.children ?? target.children ?? 0;
+        const infants = args.infants ?? target.infants ?? 0;
+        const pets = args.pets ?? target.pets ?? 0;
+        if (!Number.isSafeInteger(adults) || adults < 1)
+          throw new Error("Use a positive whole number for --adults.");
+        for (const [flag, value] of [
+          ["children", children],
+          ["infants", infants],
+          ["pets", pets],
+        ] as const) {
+          if (!Number.isSafeInteger(value) || value < 0)
+            throw new Error(`Use a non-negative whole number for --${flag}.`);
+        }
+        startRawCache(args);
+        const quote = await quoteStay({
+          id: target.id,
+          checkin,
+          checkout,
+          adults,
+          children,
+          infants,
+          pets,
+        });
+        if (args.json) return console.log(JSON.stringify(quote));
+        console.log(formatQuoteMarkdown(quote));
+      },
+    );
 }
 
 function validDate(date?: string): date is string {
@@ -143,7 +213,7 @@ function validDate(date?: string): date is string {
 }
 
 async function searchStays(url: URL, limit?: number) {
-  const page = new URL(url);
+  const page = new URL(`${url.pathname}${url.search}`, SEARCH_ORIGIN);
   const matches = new Map<string, ReturnType<typeof searchListing>>();
   for (let index = 0; ; index++) {
     // Prices and availability never settle. Keep the latest response for each page.
@@ -170,6 +240,133 @@ async function searchStays(url: URL, limit?: number) {
     page.searchParams.set("cursor", next);
   }
   return [...matches.values()];
+}
+
+export interface SearchPriceItem {
+  description: string;
+  amount: number;
+  originalAmount?: number;
+  isTax: boolean;
+}
+
+export interface SearchPricing {
+  currency: "USD";
+  period: "stay" | "monthly";
+  total: number | null;
+  beforeTaxes: number | null;
+  taxes: number | null;
+  taxesIncluded: boolean;
+  originalTotal?: number;
+  items: SearchPriceItem[];
+  notes?: string[];
+}
+
+export interface CheckoutTaxDetail {
+  label: string;
+  amount: number;
+}
+
+export interface CheckoutPriceItem {
+  type: string;
+  title: string;
+  amount: number;
+  originalAmount?: number;
+  isTax: boolean;
+  dueAtProperty: boolean;
+  taxDetails?: CheckoutTaxDetail[];
+  notes?: string[];
+}
+
+export interface CheckoutPaymentEntry {
+  type: string;
+  title: string;
+  amount: number;
+  dueDate?: string;
+  disclaimer?: string;
+}
+
+export interface CheckoutCancellationOption {
+  id: number;
+  selected: boolean;
+  title: string;
+  total?: number;
+  description?: string;
+}
+
+export interface StayQuote {
+  id: string;
+  name: string;
+  checkin: string;
+  checkout: string;
+  nights: number;
+  guests: string;
+  rating?: string;
+  badge?: string;
+  url: string;
+  bookUrl: string;
+  pricing: {
+    currency: string;
+    total: number;
+    beforeTaxes: number;
+    taxes: number;
+    taxesAddedAtCheckout: boolean;
+    taxesLabel?: string;
+    dueNow: number;
+    dueAtProperty: number;
+    items: CheckoutPriceItem[];
+    informationalItems?: CheckoutPriceItem[];
+    paymentSchedule: CheckoutPaymentEntry[];
+    warning?: string;
+  };
+  cancellation?: {
+    title?: string;
+    subtitle?: string;
+    options?: CheckoutCancellationOption[];
+  };
+}
+
+export function parseListingTarget(input: string): {
+  id: string;
+  checkin?: string;
+  checkout?: string;
+  adults?: number;
+  children?: number;
+  infants?: number;
+  pets?: number;
+} {
+  const trimmed = input.trim();
+  if (/^\d+$/.test(trimmed)) return { id: trimmed };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(
+      "Pass a numeric Airbnb listing ID or listing URL, e.g. airbnb quote 44003713 --checkin 2027-01-02 --checkout 2027-01-08.",
+    );
+  }
+  const id = parsed.pathname.match(/^\/(?:rooms|book\/stays)\/(\d+)(?:\/|$)/)?.[1];
+  if (!/(?:^|\.)airbnb\.[a-z.]+$/i.test(parsed.hostname) || !id) {
+    throw new Error(
+      "Pass a numeric Airbnb listing ID or an Airbnb /rooms/<id> or /book/stays/<id> URL.",
+    );
+  }
+  const intParam = (...keys: string[]) => {
+    for (const key of keys) {
+      const value = parsed.searchParams.get(key);
+      if (value && /^\d+$/.test(value)) return Number(value);
+    }
+    return undefined;
+  };
+  return {
+    id,
+    checkin: parsed.searchParams.get("check_in") ?? parsed.searchParams.get("checkin") ?? undefined,
+    checkout:
+      parsed.searchParams.get("check_out") ?? parsed.searchParams.get("checkout") ?? undefined,
+    adults: intParam("adults", "numberOfAdults"),
+    children: intParam("children", "numberOfChildren"),
+    infants: intParam("infants", "numberOfInfants"),
+    pets: intParam("pets", "numberOfPets"),
+  };
 }
 
 export function parseSearchPage(state: RecordValue, url: URL) {
@@ -214,6 +411,7 @@ function searchListing(card: RecordValue, query: URLSearchParams) {
   }
   link.searchParams.set("adults", query.get("adults")!);
   link.searchParams.set("currency", "USD");
+  const { label, pricing } = parseSearchPrice(card.structuredDisplayPrice);
   return {
     id,
     name:
@@ -221,7 +419,8 @@ function searchListing(card: RecordValue, query: URLSearchParams) {
     location: card.title,
     checkin,
     checkout,
-    price: card.structuredDisplayPrice?.primaryLine?.accessibilityLabel,
+    price: label,
+    pricing,
     rating: card.avgRatingLocalized,
     details: card.structuredContent?.primaryLine?.map((line: RecordValue) => line.body).join(", "),
     cancellation: card.paymentMessages?.find(
@@ -231,6 +430,545 @@ function searchListing(card: RecordValue, query: URLSearchParams) {
     longitude: listing.location?.coordinate?.longitude,
     url: link.href,
   };
+}
+
+function parseSearchPrice(structured: RecordValue | undefined): {
+  label: string | undefined;
+  pricing: SearchPricing | undefined;
+} {
+  const primary = structured?.primaryLine;
+  const primaryLabel =
+    typeof primary?.accessibilityLabel === "string"
+      ? normalizeSpaces(primary.accessibilityLabel)
+      : undefined;
+  const details = structured?.explanationData?.priceDetails;
+  if (!Array.isArray(details) || !details.length) {
+    const total = parseUsd(primary?.discountedPrice ?? primary?.price) ?? null;
+    const originalTotal = parseUsd(primary?.originalPrice);
+    if (!primaryLabel && total === null) return { label: undefined, pricing: undefined };
+    return {
+      label: primaryLabel,
+      pricing: {
+        currency: "USD",
+        period: /\bmonthly\b/i.test(primaryLabel ?? "") ? "monthly" : "stay",
+        total,
+        beforeTaxes: total,
+        taxes: null,
+        taxesIncluded: false,
+        ...(originalTotal !== undefined ? { originalTotal } : {}),
+        items: [],
+      },
+    };
+  }
+
+  const items: SearchPriceItem[] = [];
+  const notes: string[] = [];
+  let highlight: RecordValue | undefined;
+  for (const group of details as RecordValue[]) {
+    if (group?.__typename === "DisplayPriceExplanationDisclaimer" && group.content) {
+      notes.push(normalizeSpaces(String(group.content)));
+      continue;
+    }
+    if (!Array.isArray(group?.items)) continue;
+    for (const item of group.items as RecordValue[]) {
+      if (item?.__typename === "HighlightExplanationLineItem") {
+        highlight = item;
+        continue;
+      }
+      const amount = parseUsd(item?.priceString);
+      if (amount === undefined || typeof item?.description !== "string") continue;
+      const description = normalizeSpaces(item.description);
+      const originalAmount = parseUsd(item.originalPriceString);
+      items.push({
+        description,
+        amount,
+        ...(originalAmount !== undefined ? { originalAmount } : {}),
+        isTax: /\btax(?:es)?\b/i.test(description),
+      });
+    }
+  }
+
+  const highlightLabel =
+    typeof highlight?.accessibilityLabel === "string"
+      ? normalizeSpaces(highlight.accessibilityLabel)
+      : "";
+  const period: "stay" | "monthly" =
+    /\bmonthly\b/i.test(String(highlight?.description ?? "")) ||
+    /\bmonthly\b/i.test(primaryLabel ?? "")
+      ? "monthly"
+      : "stay";
+  const explicitlyBeforeTaxes =
+    /\bbefore taxes\b/i.test(highlightLabel) || /\bbefore taxes\b/i.test(primaryLabel ?? "");
+  const taxesIncluded =
+    !explicitlyBeforeTaxes &&
+    (items.some((item) => item.isTax) ||
+      /\btotal\b/i.test(highlightLabel) ||
+      /\btotal\b/i.test(primaryLabel ?? "") ||
+      period === "monthly");
+
+  const total =
+    parseUsd(highlight?.priceString) ??
+    (items.length ? round2(items.reduce((sum, item) => sum + item.amount, 0)) : null);
+  const taxes = taxesIncluded
+    ? round2(items.filter((item) => item.isTax).reduce((sum, item) => sum + item.amount, 0))
+    : null;
+  const beforeTaxes = total === null ? null : taxesIncluded ? round2(total - (taxes ?? 0)) : total;
+  const originalTotal =
+    parseUsd(highlight?.originalPriceString) ?? parseUsd(primary?.originalPrice);
+
+  const pricing: SearchPricing = {
+    currency: "USD",
+    period,
+    total,
+    beforeTaxes,
+    taxes,
+    taxesIncluded,
+    ...(originalTotal !== undefined ? { originalTotal } : {}),
+    items,
+    ...(notes.length ? { notes } : {}),
+  };
+  return { label: formatSearchPrice(pricing) ?? primaryLabel, pricing };
+}
+
+function formatSearchPrice(pricing: SearchPricing): string | undefined {
+  if (pricing.total === null) return undefined;
+  const suffix = pricing.period === "monthly" ? "/mo" : " total";
+  if (!pricing.taxesIncluded) {
+    return `${usd(pricing.total)}${pricing.period === "monthly" ? "/mo" : ""} before taxes`;
+  }
+  const extraFees = pricing.items.filter(
+    (item, index) => index > 0 && !item.isTax && item.amount > 0,
+  );
+  const feeText = extraFees.map((item) => `${usd(item.amount)} ${item.description}`).join(", ");
+  if ((pricing.taxes ?? 0) > 0) {
+    const taxLabel = pricing.items.some((item) => item.isTax && /\bfees?\b/i.test(item.description))
+      ? "taxes & fees"
+      : "taxes";
+    const basePart = feeText
+      ? `${usd(pricing.beforeTaxes!)} incl. ${feeText}`
+      : usd(pricing.beforeTaxes!);
+    return `${usd(pricing.total)}${suffix} (${basePart} + ${usd(pricing.taxes!)} ${taxLabel})`;
+  }
+  return feeText
+    ? `${usd(pricing.total)}${suffix} (incl. ${feeText}; $0 added taxes)`
+    : `${usd(pricing.total)}${suffix} ($0 added taxes)`;
+}
+
+async function quoteStay(params: {
+  id: string;
+  checkin: string;
+  checkout: string;
+  adults: number;
+  children: number;
+  infants: number;
+  pets: number;
+}): Promise<StayQuote> {
+  const bookUrl = new URL(`/book/stays/${params.id}`, ORIGIN);
+  bookUrl.searchParams.set("checkin", params.checkin);
+  bookUrl.searchParams.set("checkout", params.checkout);
+  bookUrl.searchParams.set("numberOfAdults", String(params.adults));
+  if (params.children > 0) bookUrl.searchParams.set("numberOfChildren", String(params.children));
+  if (params.infants > 0) bookUrl.searchParams.set("numberOfInfants", String(params.infants));
+  if (params.pets > 0) bookUrl.searchParams.set("numberOfPets", String(params.pets));
+  bookUrl.searchParams.set("numberOfGuests", String(params.adults + params.children));
+  bookUrl.searchParams.set("currency", "USD");
+
+  const state = await cachedJson(latestChunk(`airbnb/quote/${params.id}`), async () => {
+    const response = await fetch(bookUrl, { signal: AbortSignal.timeout(30_000) }).catch(
+      (error) => {
+        throw new Error(
+          `Airbnb quote failed (${error.message}). Check your connection and try again.`,
+        );
+      },
+    );
+    if (!response.ok)
+      throw new Error(
+        `Airbnb quote returned HTTP ${response.status}. Try again later or open ${bookUrl}.`,
+      );
+    return scriptJson(await response.text(), "data-deferred-state-0");
+  });
+  return parseCheckoutQuote(state, { ...params, bookUrl });
+}
+
+export function parseCheckoutQuote(
+  state: RecordValue,
+  params: {
+    id: string;
+    checkin: string;
+    checkout: string;
+    adults: number;
+    children: number;
+    infants: number;
+    pets: number;
+    bookUrl: URL;
+  },
+): StayQuote {
+  const checkout = state.niobeClientData?.find(([key]: [string, RecordValue]) =>
+    key.startsWith("stayCheckout"),
+  )?.[1]?.data?.presentation?.stayCheckout;
+  if (!checkout?.sections)
+    throw new Error(
+      `Airbnb did not return checkout pricing for listing ${params.id}. Open ${params.bookUrl} to verify.`,
+    );
+
+  const productDetails = checkout.sections.sectionConfiguration?.data?.find(
+    (section: RecordValue) => section.sectionId === "PRODUCT_DETAILS",
+  )?.sectionData;
+  const descriptionErrors = (productDetails?.descriptions ?? [])
+    .map((desc: RecordValue) => desc?.errorMessage?.errorTitle)
+    .filter(Boolean) as string[];
+  const guestLimit = (productDetails?.descriptions ?? [])
+    .map((desc: RecordValue) => desc?.button?.action?.guestPickerData?.guestCountSummary)
+    .find(Boolean) as string | undefined;
+
+  const bootstrap = checkout.sections.temporaryQuickPayData?.bootstrapPayments;
+  const breakdown = bootstrap?.productPriceBreakdown?.priceBreakdown;
+  if (!breakdown) {
+    if (descriptionErrors.length) {
+      const limitHint =
+        guestLimit && descriptionErrors.some((e) => /guest/i.test(e)) ? ` (${guestLimit})` : "";
+      throw new Error(
+        `Airbnb listing ${params.id} cannot be quoted for ${params.checkin} → ${params.checkout}: ${descriptionErrors.join("; ")}${limitHint}.`,
+      );
+    }
+    throw new Error(
+      `Airbnb listing ${params.id} was not found or is unavailable for ${params.checkin} → ${params.checkout}.`,
+    );
+  }
+
+  const periods = (bootstrap?.paymentPlanSchedule?.priceSchedule?.displayPaymentPeriods ??
+    []) as RecordValue[];
+  let items: CheckoutPriceItem[];
+  let totalMicros: number;
+  let paymentSchedule: CheckoutPaymentEntry[];
+  let dueNow: number;
+  let dueAtProperty: number;
+
+  if (periods.length > 0) {
+    items = periods.flatMap((period) =>
+      ((period.displayPriceItems ?? []) as RecordValue[])
+        .map(parseCheckoutItem)
+        .filter((item): item is CheckoutPriceItem => item !== undefined),
+    );
+    totalMicros = periods.reduce(
+      (sum, period) =>
+        sum + (parseMicros(period.paymentPeriodTotalPriceItem?.total?.amountMicros) ?? 0),
+      0,
+    );
+    paymentSchedule = periods
+      .map((period) => {
+        const entry = period.paymentPeriodTotalPriceItem;
+        const amount = parseCheckoutAmount(entry?.total);
+        if (amount === undefined) return undefined;
+        return {
+          type: String(entry?.type ?? "TOTAL"),
+          title: normalizeSpaces(String(entry?.localizedTitle ?? "Payment")),
+          amount,
+          ...(period.dueDate ? { dueDate: String(period.dueDate).slice(0, 10) } : {}),
+        };
+      })
+      .filter((entry): entry is CheckoutPaymentEntry => entry !== undefined);
+    dueNow = paymentSchedule[0]?.amount ?? round2(totalMicros / 1_000_000);
+    dueAtProperty = round2(
+      items.filter((item) => item.dueAtProperty).reduce((sum, item) => sum + item.amount, 0),
+    );
+  } else {
+    items = ((breakdown.priceItems ?? []) as RecordValue[])
+      .map(parseCheckoutItem)
+      .filter((item): item is CheckoutPriceItem => item !== undefined);
+    const breakdownTotal = parseMicros(breakdown.total?.total?.amountMicros);
+    totalMicros =
+      breakdownTotal ?? Math.round(items.reduce((sum, item) => sum + item.amount, 0) * 1_000_000);
+    paymentSchedule = (
+      (bootstrap?.paymentPlanSchedule?.priceSchedule?.priceItems ?? []) as RecordValue[]
+    )
+      .map((entry) => {
+        const amount = parseCheckoutAmount(entry?.total);
+        if (amount === undefined) return undefined;
+        const disclaimer = entry?.explanationData?.disclaimerText;
+        return {
+          type: String(entry?.type ?? "PAYMENT"),
+          title: normalizeSpaces(String(entry?.localizedTitle ?? "Payment")),
+          amount,
+          ...(disclaimer ? { disclaimer: normalizeSpaces(String(disclaimer)) } : {}),
+        };
+      })
+      .filter((entry): entry is CheckoutPaymentEntry => entry !== undefined);
+    const offlineScheduled = paymentSchedule
+      .filter((entry) => entry.type === "PAY_OFFLINE")
+      .reduce((sum, entry) => sum + entry.amount, 0);
+    const passThroughSum = items
+      .filter((item) => item.dueAtProperty)
+      .reduce((sum, item) => sum + item.amount, 0);
+    dueAtProperty = round2(offlineScheduled || passThroughSum);
+    const payNowEntry = paymentSchedule.find((entry) => entry.type === "PAY_NOW");
+    dueNow = payNowEntry ? payNowEntry.amount : round2(totalMicros / 1_000_000 - dueAtProperty);
+  }
+
+  const total = round2(totalMicros / 1_000_000);
+  const taxes = round2(
+    items.filter((item) => item.isTax).reduce((sum, item) => sum + item.amount, 0),
+  );
+  const beforeTaxes = round2(total - taxes);
+  const informationalItems = ((breakdown.informationalPriceItems ?? []) as RecordValue[])
+    .map(parseCheckoutItem)
+    .filter((item): item is CheckoutPriceItem => item !== undefined);
+
+  const listingDetails = productDetails?.listingDetails;
+  const cancellationData = productDetails?.cancellationPolicy;
+  const defaultPolicyId = cancellationData?.tieredPricingModal?.defaultOptionId;
+  const cancellationOptions = (
+    (cancellationData?.tieredPricingModal?.tieredPricingOptions ?? []) as RecordValue[]
+  ).map((option): CheckoutCancellationOption => {
+    const title = normalizeSpaces(String(option.title ?? ""));
+    const totalMatch = title.match(/\$[\d,]+(?:\.\d+)?(?:\s*USD)?/i);
+    const parsedTotal = totalMatch ? parseUsd(totalMatch[0]) : undefined;
+    return {
+      id: Number(option.id),
+      selected: option.id === defaultPolicyId,
+      title,
+      ...(parsedTotal !== undefined ? { total: parsedTotal } : {}),
+      ...(option.description ? { description: normalizeSpaces(String(option.description)) } : {}),
+    };
+  });
+
+  const roomUrl = new URL(`/rooms/${params.id}`, ORIGIN);
+  roomUrl.searchParams.set("check_in", params.checkin);
+  roomUrl.searchParams.set("check_out", params.checkout);
+  roomUrl.searchParams.set("adults", String(params.adults));
+  if (params.children > 0) roomUrl.searchParams.set("children", String(params.children));
+  if (params.infants > 0) roomUrl.searchParams.set("infants", String(params.infants));
+  if (params.pets > 0) roomUrl.searchParams.set("pets", String(params.pets));
+  roomUrl.searchParams.set("currency", "USD");
+
+  const nights = Math.round(
+    (Date.parse(`${params.checkout}T00:00:00Z`) - Date.parse(`${params.checkin}T00:00:00Z`)) /
+      86_400_000,
+  );
+  const guestSummary =
+    guests({
+      numberOfAdults: params.adults,
+      numberOfChildren: params.children,
+      numberOfInfants: params.infants,
+      numberOfPets: params.pets,
+    }) ?? `${params.adults} adult${params.adults === 1 ? "" : "s"}`;
+
+  return {
+    id: params.id,
+    name: normalizeSpaces(String(listingDetails?.title ?? `Listing ${params.id}`)),
+    checkin: params.checkin,
+    checkout: params.checkout,
+    nights,
+    guests: guestSummary,
+    ...(listingDetails?.rating ? { rating: normalizeSpaces(String(listingDetails.rating)) } : {}),
+    ...(listingDetails?.badgeText
+      ? { badge: normalizeSpaces(String(listingDetails.badgeText)) }
+      : {}),
+    url: roomUrl.href,
+    bookUrl: params.bookUrl.href,
+    pricing: {
+      currency: String(breakdown.total?.total?.currency ?? "USD"),
+      total,
+      beforeTaxes,
+      taxes,
+      taxesAddedAtCheckout: taxes > 0,
+      ...(breakdown.total?.supplementaryLabel
+        ? { taxesLabel: normalizeSpaces(String(breakdown.total.supplementaryLabel)) }
+        : {}),
+      dueNow,
+      dueAtProperty,
+      items,
+      ...(informationalItems.length ? { informationalItems } : {}),
+      paymentSchedule,
+      ...(breakdown.warningMessage
+        ? { warning: normalizeSpaces(String(breakdown.warningMessage)) }
+        : {}),
+    },
+    ...(cancellationData
+      ? {
+          cancellation: {
+            ...(cancellationData.title
+              ? { title: normalizeSpaces(String(cancellationData.title)) }
+              : {}),
+            ...(cancellationData.subtitle
+              ? { subtitle: normalizeSpaces(String(cancellationData.subtitle)) }
+              : {}),
+            ...(cancellationOptions.length ? { options: cancellationOptions } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+const GENERIC_TAX_BLURB =
+  /^Taxes on accommodation such as Occupancy Tax, VAT, or GST\. May also include tourism fees\.$/i;
+
+function parseCheckoutItem(item: RecordValue): CheckoutPriceItem | undefined {
+  const amount = parseCheckoutAmount(item?.total);
+  if (amount === undefined) return undefined;
+  const type = String(item.type ?? "OTHER");
+  const title = normalizeSpaces(String(item.localizedTitle ?? type));
+  const originalAmount = parseCheckoutAmount(
+    item.pricingDiscountDataForDisplayPriceItem?.barDisplayPriceAmountWithoutDiscount,
+  );
+  const isTax = /(?:^|_)TAX(?:ES)?(?:_|$)/i.test(type);
+  const dueAtProperty = type.startsWith("PASS_THROUGH_");
+
+  const rawExplanations = new Set<string>();
+  if (typeof item.localizedExplanation === "string" && item.localizedExplanation.trim()) {
+    rawExplanations.add(item.localizedExplanation.trim());
+  }
+  for (const nested of (item.nestedPriceItems ?? []) as RecordValue[]) {
+    if (typeof nested?.localizedExplanation === "string" && nested.localizedExplanation.trim()) {
+      rawExplanations.add(nested.localizedExplanation.trim());
+    }
+  }
+
+  const taxDetails: CheckoutTaxDetail[] = [];
+  const notes: string[] = [];
+  for (const block of rawExplanations) {
+    for (const rawLine of block.split(/\r?\n/)) {
+      const line = normalizeSpaces(rawLine);
+      if (!line || GENERIC_TAX_BLURB.test(line)) continue;
+      const taxMatch = line.match(/^([+\-\u2212]?\$[\d,]+(?:\.\d+)?(?:\s*USD)?)\s+(.+)$/i);
+      const parsedAmount = taxMatch ? parseUsd(taxMatch[1]) : undefined;
+      if (isTax && taxMatch && parsedAmount !== undefined) {
+        taxDetails.push({ label: taxMatch[2], amount: parsedAmount });
+      } else if (!notes.includes(line)) {
+        notes.push(line);
+      }
+    }
+  }
+
+  return {
+    type,
+    title,
+    amount,
+    ...(originalAmount !== undefined ? { originalAmount } : {}),
+    isTax,
+    dueAtProperty,
+    ...(taxDetails.length ? { taxDetails } : {}),
+    ...(notes.length ? { notes } : {}),
+  };
+}
+
+function formatQuoteMarkdown(quote: StayQuote): string {
+  const { pricing } = quote;
+  const taxSummary = pricing.taxesAddedAtCheckout
+    ? `includes ${usd(pricing.taxes)} taxes; ${usd(pricing.beforeTaxes)} before taxes`
+    : "$0 added taxes at checkout";
+  const dueSummary =
+    pricing.dueAtProperty > 0
+      ? `${usd(pricing.dueNow)} due at booking · ${usd(pricing.dueAtProperty)} due at property`
+      : pricing.paymentSchedule.length > 1
+        ? pricing.paymentSchedule.map((entry) => `${entry.title}: ${usd(entry.amount)}`).join(" · ")
+        : undefined;
+
+  const metaFields = [
+    field("Dates", `${quote.checkin} → ${quote.checkout} (${countLabel(quote.nights, "night")})`),
+    field("Guests", quote.guests),
+    field("Rating", [quote.rating, quote.badge].filter(Boolean).join(" · ")),
+    field("Total", `${usd(pricing.total)} ${pricing.currency} (${taxSummary})`),
+    field("Payment", dueSummary),
+    `- **Book page:** [Open checkout](${quote.bookUrl})`,
+  ].filter(Boolean);
+
+  const lines = [
+    `# [${md(quote.name)}](${quote.url})`,
+    "",
+    ...metaFields,
+    "",
+    "## Price breakdown",
+    "",
+    ...pricing.items.flatMap((item) => {
+      const extras = [
+        item.originalAmount !== undefined ? `was ${usd(item.originalAmount)}` : "",
+        item.dueAtProperty ? "due at property" : "",
+      ]
+        .filter(Boolean)
+        .join("; ");
+      const head = `- ${md(item.title)}: ${usd(item.amount)}${extras ? ` (${md(extras)})` : ""}`;
+      const sub = [
+        ...(item.taxDetails ?? []).map((tax) => `  - ${md(tax.label)}: ${usd(tax.amount)}`),
+        ...(item.notes ?? []).map((note) => `  - ${md(note)}`),
+      ];
+      return [head, ...sub];
+    }),
+    `- **Total:** ${usd(pricing.total)}`,
+  ];
+
+  if (pricing.informationalItems?.length) {
+    lines.push(
+      "",
+      "## Additional fees",
+      "",
+      ...pricing.informationalItems.map((item) => `- ${md(item.title)}: ${usd(item.amount)}`),
+    );
+  }
+  if (pricing.warning) lines.push("", `> ${md(pricing.warning)}`);
+
+  if (quote.cancellation?.options?.length) {
+    lines.push(
+      "",
+      "## Cancellation options",
+      "",
+      ...quote.cancellation.options.map(
+        (option) =>
+          `- **${md(option.title)}${option.selected ? " (selected)" : ""}**${option.description ? ` — ${md(option.description)}` : ""}`,
+      ),
+    );
+  } else if (quote.cancellation?.title || quote.cancellation?.subtitle) {
+    lines.push(
+      "",
+      "## Cancellation",
+      "",
+      `- ${md([quote.cancellation.title, quote.cancellation.subtitle].filter(Boolean).join(" — "))}`,
+    );
+  }
+
+  return lines.join("\n");
+}
+
+function normalizeSpaces(value: string): string {
+  return value
+    .replace(/[\u00a0\u2009\u202f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function parseMicros(value: unknown): number | undefined {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function parseCheckoutAmount(amount: RecordValue | undefined): number | undefined {
+  const micros = parseMicros(amount?.amountMicros);
+  if (micros !== undefined) return round2(micros / 1_000_000);
+  return parseUsd(amount?.amountFormatted);
+}
+
+function parseUsd(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = normalizeSpaces(value);
+  const match = cleaned.match(/^([+\-\u2212]?)\s*\$\s*([\d,]+(?:\.\d+)?)(?:\s*USD)?$/i);
+  if (!match) return undefined;
+  const amount = Number(match[2].replaceAll(",", ""));
+  if (!Number.isFinite(amount)) return undefined;
+  return match[1] === "-" || match[1] === "\u2212" ? -amount : amount;
+}
+
+const USD_FORMAT = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+});
+
+function usd(value: number): string {
+  return USD_FORMAT.format(value);
 }
 
 async function createClient(refresh: boolean): Promise<AirbnbClient> {
