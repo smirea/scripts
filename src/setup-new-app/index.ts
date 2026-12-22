@@ -585,7 +585,7 @@ function scaffoldApp(args: ScaffoldArgs) {
       console.log(`[dry-run] GitHub: force-push to ${existingRepo.sshUrl} (${branch})`);
     } else {
       console.log(
-        `[dry-run] GitHub: create ${args.repo} repo ${repository}, watch all activity, and invite AI collaborator`,
+        `[dry-run] GitHub: create ${args.repo} repo ${repository}, watch all activity, delete merged PR branches, and invite AI collaborator`,
       );
     }
     const extraTargets = resolveSwiftTargets(args);
@@ -957,6 +957,7 @@ function scaffoldApp(args: ScaffoldArgs) {
       cmd(
         "GH_REPO= gh api --silent -X PUT 'repos/{owner}/{repo}/subscription' -F subscribed=true -F ignored=false",
       );
+      cmd("GH_REPO= gh repo edit --delete-branch-on-merge");
     }
     const manual = plan ? connectGithubActions(plan, { interactive: !!process.stdin.isTTY }) : [];
     cmd(`git push ${overwriteExistingRepo ? "--force " : ""}-u origin ${shellQuote(branch)}`);
@@ -1020,7 +1021,8 @@ if (import.meta.main) {
             type: "string",
             choices: repoTypes,
             default: "public" as RepoType,
-            describe: "GitHub repo type (the signed-in account watches all activity on new repos)",
+            describe:
+              "GitHub repo type (new repos watch all activity and auto-delete merged PR branches)",
           })
           .option("overwrite-existing-repo", {
             type: "boolean",
