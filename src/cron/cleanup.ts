@@ -39,6 +39,7 @@ const CONTAINER_ROOT = path.join(
   "Library/Application Support/com.apple.container/containers",
 );
 const CONTAINER_LOGS = path.join(home, "Library/Logs/repo-containers");
+const SIMULATOR_GC_LOG = path.join(home, "Library/Logs/agent-simulator-gc.log");
 const REPO_CONTAINERS_STATE = path.join(home, "code/.repo-containers");
 const PACKAGE_STAMP = path.join(STATE_DIR, "last-package-prune");
 const WEEK_MS = 7 * 24 * 60 * 60_000;
@@ -56,7 +57,11 @@ export const CLEANUP_STEPS: Step[] = [
   { name: "repo containers", action: containers },
   {
     name: "logs",
-    action: (dryRun) => [...trimLogs(CONTAINER_LOGS, dryRun), ...trimLog(LOG_FILE, dryRun)],
+    action: (dryRun) => [
+      ...trimLogs(CONTAINER_LOGS, dryRun),
+      ...trimLog(LOG_FILE, dryRun),
+      ...trimLog(SIMULATOR_GC_LOG, dryRun),
+    ],
   },
   { name: "/tmp", action: (dryRun) => removeStale(TMP, dryRun) },
   { name: "xcode derived data", action: (dryRun) => removeStale(DERIVED_DATA, dryRun) },

@@ -1,6 +1,10 @@
 #!/usr/bin/env bun
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
+
 import { createScript } from "./utils/createScript";
-import { checkout } from "./utils/shell";
+import { checkout, run } from "./utils/shell";
 import {
   claim,
   devices,
@@ -13,6 +17,11 @@ import {
   status,
   waitForRoom,
 } from "./utils/simulators";
+
+const LAUNCHD_LABEL = "com.stefan.agent-simulator-gc";
+const GC_INTERVAL_SECONDS = 20 * 60;
+const PLIST = path.join(homedir(), "Library/LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+const LOG_FILE = path.join(homedir(), "Library/Logs/agent-simulator-gc.log");
 
 function here() {
   const current = checkout(process.cwd());
@@ -96,6 +105,84 @@ await createScript("agent-simulator")
       console.log(status());
     },
   )
+  .command(
+    "install",
+    "Install the 20-minute LaunchAgent that runs `agent-simulator gc`",
+    (y) => y.option("dry-run", { type: "boolean", default: false }),
+    (argv) => installGcLaunchAgent(argv.dryRun),
+  )
+  .command("uninstall", "Remove the `agent-simulator gc` LaunchAgent", {}, () =>
+    uninstallGcLaunchAgent(),
+  )
   .command("status", "Print CPU, load, and booted simulators", {}, () => console.log(status()))
   .demandCommand(1)
   .parseAsync();
+
+function installGcLaunchAgent(dryRun: boolean) {
+  const bun = Bun.which("bun");
+  if (!bun)
+    throw new Error(
+      "`bun` is not on PATH; install it (curl -fsSL https://bun.sh/install | bash) and rerun.",
+    );
+  const home = homedir();
+  const pathEnv = [
+    path.dirname(bun),
+    path.join(home, "bin"),
+    path.join(home, ".local/bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+  ].join(":");
+  const args = [bun, "--no-env-file", import.meta.path, "gc"];
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+${args.map((arg) => `    <string>${arg}</string>`).join("\n")}
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${home}</string>
+  <key>StartInterval</key>
+  <integer>${GC_INTERVAL_SECONDS}</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>${LOG_FILE}</string>
+  <key>StandardErrorPath</key>
+  <string>${LOG_FILE}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${pathEnv}</string>
+  </dict>
+</dict>
+</plist>
+`;
+  if (dryRun) {
+    console.log(`Would write ${PLIST}:\n${plist}`);
+    return;
+  }
+  mkdirSync(path.dirname(PLIST), { recursive: true });
+  mkdirSync(path.dirname(LOG_FILE), { recursive: true });
+  writeFileSync(PLIST, plist);
+  const domain = `gui/${process.getuid!()}`;
+  run(["launchctl", "bootout", `${domain}/${LAUNCHD_LABEL}`], { allowFail: true });
+  run(["launchctl", "bootstrap", domain, PLIST]);
+  console.log(`Installed ${PLIST} (every ${GC_INTERVAL_SECONDS / 60} min). Logs: ${LOG_FILE}`);
+}
+
+function uninstallGcLaunchAgent() {
+  const domain = `gui/${process.getuid!()}`;
+  run(["launchctl", "bootout", `${domain}/${LAUNCHD_LABEL}`], { allowFail: true });
+  if (existsSync(PLIST)) unlinkSync(PLIST);
+  console.log(`Removed ${PLIST}.`);
+}

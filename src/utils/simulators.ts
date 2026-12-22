@@ -9,7 +9,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, totalmem } from "node:os";
 import { basename, join } from "node:path";
 
 import { type Checkout, run } from "./shell";
@@ -30,7 +30,11 @@ export const CLAIM_FILE = "agent-simulator-claim";
 const LEGACY_CLAIM_FILES = ["procrastimate-worktree", "a-better-me-worktree"];
 
 export const CPU_LIMIT = 70;
-export const MAX_BOOTED = Number(process.env.AGENT_SIMULATOR_MAX_BOOTED ?? 4);
+export function defaultMaxBooted(totalMemBytes = totalmem()): number {
+  const ramGb = totalMemBytes / 1024 ** 3;
+  return Math.max(1, Math.ceil((ramGb - 8) / 8));
+}
+export const MAX_BOOTED = Number(process.env.AGENT_SIMULATOR_MAX_BOOTED ?? defaultMaxBooted());
 // Short enough that the wait plus an incremental build fits an agent's 600-second tool limit.
 const WAIT_MS = 3 * 60_000;
 const IDLE_MS = 15 * 60_000;
