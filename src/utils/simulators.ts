@@ -93,32 +93,138 @@ function unclaim(device: Device) {
     if (existsSync(join(device.dataPath, name))) unlinkSync(join(device.dataPath, name));
 }
 
-const SESSIONS = join(homedir(), ".t3/userdata/device/agent-device/sessions");
+const AGENT_DEVICE_STATE_DIR = join(homedir(), ".t3/userdata/device/agent-device");
+const SESSIONS = join(AGENT_DEVICE_STATE_DIR, "sessions");
+const AGENT_DEVICE_TOOLS = join(homedir(), ".t3/tools/agent-device");
 
-/** agent-device, which T3's `device_open` drives through, logs each request with the UDID in its session folder. */
-function drivenRecently(udid: string): boolean {
-  if (!existsSync(SESSIONS)) return false;
-  return (
+// Matches NSLog / xcodebuild timestamps like `2026-12-23 08:09:21.052485-0600`.
+const RUNNER_ACTIVITY_LINE =
+  /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2})(\d{2})\b.*(?:AGENT_DEVICE_RUNNER_COMMAND_|Running tests\.\.\.)/;
+
+/** Last real command or startup timestamp in an agent-device `runner.log`, ignoring `IDLE_KEEPALIVE` heartbeats. */
+export function lastRunnerActivityMs(log: string): number | undefined {
+  let latest: number | undefined;
+  for (const line of log.split("\n")) {
+    const match = RUNNER_ACTIVITY_LINE.exec(line);
+    if (!match) continue;
+    const [, date, time, tzHour, tzMin] = match;
+    const ms = Date.parse(`${date}T${time}${tzHour}:${tzMin}`);
+    if (!Number.isNaN(ms)) latest = ms;
+  }
+  return latest;
+}
+
+/** True when a `ps` command line is an active external process using `udid` (not CoreSimulator internals or an idle agent-device runner). */
+export function isActiveDeviceProcess(command: string, udid: string): boolean {
+  if (!command.includes(udid)) return false;
+  if (command.includes("/CoreSimulator/")) return false;
+  // Idle agent-device runners stay alive between commands; real agent-device activity is checked via drivenRecently().
+  if (command.includes("AgentDeviceRunnerUITests") || command.includes("/.agent-device/")) {
+    return false;
+  }
+  return true;
+}
+
+/** agent-device, which T3's `device_open` drives through, logs real commands in `request-records/` and `runner.log`. */
+export function drivenRecently(
+  udid: string,
+  { sessionsDir = SESSIONS, nowMs = Date.now(), idleMs = IDLE_MS } = {},
+): boolean {
+  if (!existsSync(sessionsDir)) return false;
+  const cutoff = nowMs - idleMs;
+  for (const entry of readdirSync(sessionsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = join(sessionsDir, entry.name);
+    const runnerLog = join(dir, "runner.log");
+    let runnerText: string | undefined;
+    const readRunnerLog = () =>
+      (runnerText ??= existsSync(runnerLog) ? readFileSync(runnerLog, "utf8") : "");
+
+    const recordsDir = join(dir, "request-records");
+    if (existsSync(recordsDir)) {
+      for (const file of readdirSync(recordsDir)) {
+        const recordPath = join(recordsDir, file);
+        const stat = statSync(recordPath, { throwIfNoEntry: false });
+        if (!stat?.isFile() || stat.mtimeMs < cutoff) continue;
+        if (readFileSync(recordPath, "utf8").includes(udid) || readRunnerLog().includes(udid)) {
+          return true;
+        }
+      }
+    }
+
+    const runnerStat = statSync(runnerLog, { throwIfNoEntry: false });
+    if (runnerStat?.isFile() && runnerStat.mtimeMs >= cutoff) {
+      const text = readRunnerLog();
+      if (!text.includes(udid)) continue;
+      const activeAt = lastRunnerActivityMs(text);
+      if (activeAt !== undefined) {
+        if (activeAt >= cutoff) return true;
+      } else if (!text.includes("AGENT_DEVICE_RUNNER_IDLE_KEEPALIVE")) {
+        // Runner just started and has not logged `Running tests...` yet.
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+type AgentDeviceDaemonInfo = { pid?: number; version?: string };
+type AgentDeviceSession = { name?: string; id?: string; device_udid?: string };
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Closes any live T3 `agent-device` sessions bound to `udid` so its XCTest runner and device claim don't linger. */
+function closeAgentDeviceSessions(udid: string) {
+  const daemonFile = join(AGENT_DEVICE_STATE_DIR, "daemon.json");
+  if (!existsSync(daemonFile)) return;
+  let daemon: AgentDeviceDaemonInfo;
+  try {
+    daemon = JSON.parse(readFileSync(daemonFile, "utf8")) as AgentDeviceDaemonInfo;
+  } catch {
+    return;
+  }
+  if (!daemon.pid || !daemon.version || !isPidAlive(daemon.pid)) return;
+  const cli = join(
+    AGENT_DEVICE_TOOLS,
+    daemon.version,
+    "node_modules/agent-device/bin/agent-device.mjs",
+  );
+  if (!existsSync(cli)) return;
+  const raw = run(
+    [process.execPath, cli, "session", "list", "--state-dir", AGENT_DEVICE_STATE_DIR, "--json"],
+    { allowFail: true },
+  );
+  if (!raw) return;
+  let sessions: AgentDeviceSession[];
+  try {
+    sessions =
+      (JSON.parse(raw) as { data?: { sessions?: AgentDeviceSession[] } }).data?.sessions ?? [];
+  } catch {
+    return;
+  }
+  for (const session of sessions) {
+    if (!session.name || (session.device_udid !== udid && session.id !== udid)) continue;
     run(
       [
-        "find",
-        SESSIONS,
-        "-type",
-        "f",
-        "-mmin",
-        `-${IDLE_MS / 60_000}`,
-        "-exec",
-        "grep",
-        "-l",
-        udid,
-        "{}",
-        "+",
+        process.execPath,
+        cli,
+        "close",
+        "--session",
+        session.name,
+        "--shutdown",
+        "--state-dir",
+        AGENT_DEVICE_STATE_DIR,
       ],
-      {
-        allowFail: true,
-      },
-    ) !== ""
-  );
+      { allowFail: true },
+    );
+  }
 }
 
 export const simulatorName = (worktree: string, n?: number) =>
@@ -136,6 +242,7 @@ export function pairedWatches(phone: Device): string[] {
 
 /** Shuts down the simulator and the watches paired with it: ownership and idle tracking only cover phones, so a watch left booted is never collected. */
 export function shutdown(device: Device) {
+  closeAgentDeviceSessions(device.udid);
   const watches = isPhone(device) ? pairedWatches(device) : [];
   for (const udid of [device.udid, ...watches]) spawnSync("xcrun", ["simctl", "shutdown", udid]);
 }
@@ -260,6 +367,11 @@ export async function waitForRoom(what: string) {
   };
   let reason = blocked();
   if (!reason) return;
+  if (bootedPhones().length >= MAX_BOOTED) {
+    for (const message of gc()) console.error(`gc: ${message}`);
+    reason = blocked();
+    if (!reason) return;
+  }
   const deadline = Date.now() + WAIT_MS;
   console.error(`${reason}, so ${what} waits…`);
   while (reason) {
@@ -293,15 +405,13 @@ export function gc({ dryRun = false } = {}): string[] {
     messages.push(`${dryRun ? "Would: " : ""}${message}`);
     if (!dryRun) action();
   };
-  // A booted simulator's own processes carry its UDID in their paths, so only processes outside CoreSimulator count.
-  const processes = run(["ps", "-axww", "-o", "command="], { allowFail: true })
-    .split("\n")
-    .filter((line) => !line.includes("/CoreSimulator/"));
+  const processes = run(["ps", "-axww", "-o", "command="], { allowFail: true }).split("\n");
   for (const device of devices()) {
     const claimed = owner(device);
     if (!claimed) continue;
     const inUse =
-      processes.some((line) => line.includes(device.udid)) || drivenRecently(device.udid);
+      processes.some((line) => isActiveDeviceProcess(line, device.udid)) ||
+      drivenRecently(device.udid);
     if (!existsSync(join(claimed.worktree, ".git"))) {
       // Only a simulator made for that worktree is deleted; a stock one it borrowed just loses the claim.
       if (!namedFor(claimed.worktree).test(device.name))
