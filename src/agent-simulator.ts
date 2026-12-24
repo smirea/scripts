@@ -44,9 +44,14 @@ await createScript("agent-simulator")
           describe:
             'device to create when missing, such as "iPhone Duo"; the newest iPhone Pro by default',
         })
+        .option("runtime", {
+          type: "string",
+          describe:
+            'iOS runtime identifier (e.g. "iOS-27-2" or full com.apple.CoreSimulator.SimRuntime.*) to disambiguate or require',
+        })
         .option("dry-run", { type: "boolean", default: false }),
     async (argv) => {
-      const udid = await ensure(here(), argv.n, argv.dryRun, argv.model);
+      const udid = await ensure(here(), argv.n, argv.dryRun, argv.model, argv.runtime);
       if (udid) console.log(udid);
     },
   )
@@ -71,6 +76,7 @@ await createScript("agent-simulator")
       }),
     async (argv) => {
       const device = argv.udid ? devices().find((device) => device.udid === argv.udid) : undefined;
+      if (argv.udid && !device) throw new Error(`No simulator ${argv.udid}.`);
       if (device?.state === "Booted") return;
       await waitForRoom(`booting ${device?.name ?? "a simulator"}`);
     },

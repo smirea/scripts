@@ -8,6 +8,10 @@ import {
   drivenRecently,
   isActiveDeviceProcess,
   lastRunnerActivityMs,
+  selectExistingSimulator,
+  selectSimulatorSpec,
+  type Device,
+  type SimulatorRuntime,
 } from "./simulators";
 
 const GiB = 1024 ** 3;
@@ -122,5 +126,141 @@ describe("drivenRecently", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+const STANDARD_27_2: SimulatorRuntime = {
+  identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+  version: "27.2",
+  buildversion: "24B8117",
+  name: "iOS 27.2",
+  platform: "iOS",
+  isAvailable: true,
+  supportedDeviceTypes: [
+    { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro", name: "iPhone 18 Pro" },
+    {
+      identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro-Max",
+      name: "iPhone 18 Pro Max",
+    },
+    { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro", name: "iPhone 17 Pro" },
+  ],
+};
+
+const DUO_27_2: SimulatorRuntime = {
+  identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4",
+  version: "27.2",
+  buildversion: "24B91016s",
+  name: "iOS 27.2",
+  platform: "iOS",
+  isAvailable: true,
+  supportedDeviceTypes: [
+    { identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo", name: "iPhone Duo" },
+  ],
+};
+
+describe("selectSimulatorSpec", () => {
+  test("selects the newest iPhone Pro regardless of runtime order and resolves explicit models across sibling runtimes", () => {
+    // Reproducing the iOS 27.2 + iOS 27.2-iPhone19-4 tie: default always picks iPhone 18 Pro, never iPhone Duo.
+    expect(selectSimulatorSpec([STANDARD_27_2, DUO_27_2])).toEqual({
+      runtime: STANDARD_27_2,
+      type: STANDARD_27_2.supportedDeviceTypes[0],
+    });
+    expect(selectSimulatorSpec([DUO_27_2, STANDARD_27_2])).toEqual({
+      runtime: STANDARD_27_2,
+      type: STANDARD_27_2.supportedDeviceTypes[0],
+    });
+    expect(selectSimulatorSpec([STANDARD_27_2, DUO_27_2], { model: "iPhone Duo" })).toEqual({
+      runtime: DUO_27_2,
+      type: DUO_27_2.supportedDeviceTypes[0],
+    });
+    expect(selectSimulatorSpec([STANDARD_27_2, DUO_27_2], { model: "iPhone 17 Pro" })).toEqual({
+      runtime: STANDARD_27_2,
+      type: STANDARD_27_2.supportedDeviceTypes[2],
+    });
+  });
+
+  test("refuses to guess when no iPhone Pro exists or when multiple runtimes tie on the same version", () => {
+    expect(() => selectSimulatorSpec([DUO_27_2])).toThrow(/iPhone <N> Pro/);
+
+    const beta27_2: SimulatorRuntime = {
+      ...STANDARD_27_2,
+      identifier: "com.apple.CoreSimulator.SimRuntime.iOS-27-2-beta",
+      buildversion: "24B9999",
+    };
+    expect(() => selectSimulatorSpec([STANDARD_27_2, beta27_2])).toThrow(
+      /Multiple iOS 27\.2 runtimes/,
+    );
+    expect(() =>
+      selectSimulatorSpec([STANDARD_27_2, beta27_2], { model: "iPhone 18 Pro" }),
+    ).toThrow(/Multiple iOS 27\.2 runtimes/);
+
+    // Passing --runtime disambiguates a tied runtime version.
+    expect(selectSimulatorSpec([STANDARD_27_2, beta27_2], { runtime: "iOS-27-2-beta" })).toEqual({
+      runtime: beta27_2,
+      type: beta27_2.supportedDeviceTypes[0],
+    });
+  });
+});
+
+describe("selectExistingSimulator", () => {
+  const baseDevice: Device = {
+    name: "wt-1",
+    udid: UDID,
+    state: "Shutdown",
+    isAvailable: true,
+    deviceTypeIdentifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-Duo",
+    dataPath: "/tmp/sim-1",
+    runtime: DUO_27_2.identifier,
+  };
+
+  test("rejects duplicate matching simulators, unavailable simulators, and model or runtime mismatches instead of guessing", () => {
+    const second: Device = { ...baseDevice, udid: "SECOND-UDID" };
+    expect(() =>
+      selectExistingSimulator([baseDevice, second], {
+        name: "wt-1",
+        worktree: "/tmp/wt-1",
+        isTakenByOther: () => false,
+      }),
+    ).toThrow(/Multiple simulators match "wt-1"/);
+
+    expect(() =>
+      selectExistingSimulator([{ ...baseDevice, isAvailable: false }], {
+        name: "wt-1",
+        worktree: "/tmp/wt-1",
+        isTakenByOther: () => false,
+      }),
+    ).toThrow(/is unavailable/);
+
+    expect(() =>
+      selectExistingSimulator([baseDevice], {
+        name: "wt-1",
+        worktree: "/tmp/wt-1",
+        isTakenByOther: () => false,
+        expectedSpec: { runtime: STANDARD_27_2, type: STANDARD_27_2.supportedDeviceTypes[0] },
+        requestedModel: "iPhone 18 Pro",
+      }),
+    ).toThrow(/not "iPhone 18 Pro"/);
+
+    expect(() =>
+      selectExistingSimulator([baseDevice], {
+        name: "wt-1",
+        worktree: "/tmp/wt-1",
+        isTakenByOther: () => false,
+        expectedSpec: { runtime: STANDARD_27_2, type: STANDARD_27_2.supportedDeviceTypes[0] },
+        requestedRuntime: STANDARD_27_2.identifier,
+      }),
+    ).toThrow(/uses com\.apple\.CoreSimulator\.SimRuntime\.iOS-27-2-iPhone19-4/);
+
+    // Matching explicit model and runtime succeeds.
+    expect(
+      selectExistingSimulator([baseDevice], {
+        name: "wt-1",
+        worktree: "/tmp/wt-1",
+        isTakenByOther: () => false,
+        expectedSpec: { runtime: DUO_27_2, type: DUO_27_2.supportedDeviceTypes[0] },
+        requestedModel: "iPhone Duo",
+        requestedRuntime: "iOS-27-2-iPhone19-4",
+      }),
+    ).toEqual({ name: "wt-1", existing: baseDevice });
   });
 });

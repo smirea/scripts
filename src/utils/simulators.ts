@@ -18,10 +18,29 @@ export type Device = {
   name: string;
   udid: string;
   state: string;
+  isAvailable?: boolean;
+  deviceTypeIdentifier?: string;
   lastUsedAt?: string;
   lastBootedAt?: string;
   dataPath: string;
   runtime: string;
+};
+export type SimulatorDeviceType = {
+  identifier: string;
+  name: string;
+};
+export type SimulatorRuntime = {
+  identifier: string;
+  version: string;
+  buildversion?: string;
+  name?: string;
+  platform: string;
+  isAvailable: boolean;
+  supportedDeviceTypes: SimulatorDeviceType[];
+};
+export type SimulatorSpec = {
+  runtime: SimulatorRuntime;
+  type: SimulatorDeviceType;
 };
 export type Claim = { worktree: string; lastUsed: number };
 
@@ -255,37 +274,249 @@ export function remove(device: Device) {
     run(["xcrun", "simctl", "delete", udid], { allowFail: true });
 }
 
+const RUNTIME_PREFIX = "com.apple.CoreSimulator.SimRuntime.";
+const DEVICE_TYPE_PREFIX = "com.apple.CoreSimulator.SimDeviceType.";
+
+function compareVersions(a: string, b: string): number {
+  const normalize = (v: string) => `${v}.0.0`.split(".").slice(0, 3).join(".");
+  return Bun.semver.order(normalize(a), normalize(b));
+}
+
+function formatRuntime(runtime: SimulatorRuntime): string {
+  return runtime.buildversion
+    ? `${runtime.identifier} (${runtime.buildversion})`
+    : runtime.identifier;
+}
+
+function formatDeviceType(identifier?: string): string {
+  if (!identifier) return "unknown model";
+  return identifier.startsWith(DEVICE_TYPE_PREFIX)
+    ? identifier.slice(DEVICE_TYPE_PREFIX.length)
+    : identifier;
+}
+
+function formatAvailableModels(runtimes: SimulatorRuntime[]): string {
+  const names = [...new Set(runtimes.flatMap((r) => r.supportedDeviceTypes.map((t) => t.name)))];
+  return names.length ? names.join(", ") : "(none)";
+}
+
+function highestVersion<T extends { runtime: SimulatorRuntime }>(entries: T[]): T[] {
+  let maxVersion = entries[0].runtime.version;
+  for (const entry of entries) {
+    if (compareVersions(entry.runtime.version, maxVersion) > 0) maxVersion = entry.runtime.version;
+  }
+  return entries.filter((entry) => compareVersions(entry.runtime.version, maxVersion) === 0);
+}
+
+/**
+ * Picks an exact (runtime, deviceType) pair across available iOS runtimes without guessing.
+ * Defaults to the newest `iPhone <N> Pro` on the newest runtime that provides one; throws on
+ * missing models, missing default Pro types, or tied runtimes at the same highest iOS version.
+ */
+export function selectSimulatorSpec(
+  runtimes: SimulatorRuntime[],
+  options: { model?: string; runtime?: string } = {},
+): SimulatorSpec {
+  const iosRuntimes = runtimes.filter((r) => r.isAvailable && r.platform === "iOS");
+  if (!iosRuntimes.length) {
+    throw new Error("No iOS simulator runtime is installed. Add one in Xcode settings.");
+  }
+
+  let candidates = iosRuntimes;
+  if (options.runtime !== undefined) {
+    const requested = options.runtime.trim();
+    if (!requested) {
+      throw new Error(
+        `--runtime cannot be empty. Available runtimes: ${iosRuntimes.map(formatRuntime).join(", ")}.`,
+      );
+    }
+    const matched = iosRuntimes.filter(
+      (r) => r.identifier === requested || r.identifier === `${RUNTIME_PREFIX}${requested}`,
+    );
+    if (!matched.length) {
+      throw new Error(
+        `No available iOS simulator runtime matches "${requested}". Available runtimes: ${iosRuntimes.map(formatRuntime).join(", ")}.`,
+      );
+    }
+    if (matched.length > 1) {
+      throw new Error(
+        `Multiple available iOS simulator runtimes match "${requested}": ${matched.map(formatRuntime).join(", ")}. Pass the full identifier with --runtime <identifier>.`,
+      );
+    }
+    candidates = matched;
+  }
+
+  if (options.model !== undefined) {
+    const model = options.model.trim();
+    if (!model) {
+      throw new Error(
+        `--model cannot be empty. Available models: ${formatAvailableModels(candidates)}.`,
+      );
+    }
+    const matches = candidates.flatMap((runtime) =>
+      runtime.supportedDeviceTypes
+        .filter((type) => type.name === model)
+        .map((type) => ({ runtime, type })),
+    );
+    if (!matches.length) {
+      throw new Error(
+        `No available iOS simulator runtime supports "${model}". Available models: ${formatAvailableModels(candidates)}. Pass one with --model "<name>".`,
+      );
+    }
+    const best = highestVersion(matches);
+    if (best.length > 1) {
+      throw new Error(
+        `Multiple iOS ${best[0].runtime.version} runtimes support "${model}": ${best.map((m) => formatRuntime(m.runtime)).join(", ")}. Pass --runtime <identifier> to choose one.`,
+      );
+    }
+    return best[0];
+  }
+
+  const pros = candidates.flatMap((runtime) =>
+    runtime.supportedDeviceTypes.flatMap((type) => {
+      const match = type.name.match(/^iPhone (\d+) Pro$/);
+      return match ? [{ runtime, type, generation: Number(match[1]) }] : [];
+    }),
+  );
+  if (!pros.length) {
+    throw new Error(
+      `No available iOS simulator runtime has a default "iPhone <N> Pro" device type. Pass --model "<name>" explicitly. Available models: ${formatAvailableModels(candidates)}.`,
+    );
+  }
+  const onNewestRuntime = highestVersion(pros);
+  const maxGeneration = Math.max(...onNewestRuntime.map((entry) => entry.generation));
+  const best = onNewestRuntime.filter((entry) => entry.generation === maxGeneration);
+  if (best.length > 1) {
+    throw new Error(
+      `Multiple iOS ${best[0].runtime.version} runtimes support "${best[0].type.name}": ${best.map((m) => formatRuntime(m.runtime)).join(", ")}. Pass --runtime <identifier> to choose one.`,
+    );
+  }
+  return { runtime: best[0].runtime, type: best[0].type };
+}
+
+/**
+ * Resolves the worktree's simulator slot without guessing across duplicate names, unavailable
+ * simulators, or an existing simulator whose model/runtime disagrees with explicit flags.
+ */
+export function selectExistingSimulator(
+  all: Device[],
+  {
+    name: baseName,
+    worktree,
+    isTakenByOther,
+    expectedSpec,
+    requestedModel,
+    requestedRuntime,
+  }: {
+    name: string;
+    worktree: string;
+    isTakenByOther: (device: Device) => boolean;
+    expectedSpec?: SimulatorSpec;
+    requestedModel?: string;
+    requestedRuntime?: string;
+  },
+): { name: string; existing?: Device } {
+  // Worktree directories repeat across projects (two `agent-migrate` checkouts), so a name another live worktree holds
+  // gets a suffix from this worktree's path.
+  const taken = all.some(
+    (device) => device.name === baseName && isPhone(device) && isTakenByOther(device),
+  );
+  const name = taken ? `${baseName}-${Bun.hash(worktree).toString(36).slice(0, 6)}` : baseName;
+  const matches = all.filter(
+    (device) => device.name === name && isPhone(device) && !isTakenByOther(device),
+  );
+  if (matches.length > 1) {
+    const details = matches
+      .map(
+        (d) => `${d.udid} (${formatDeviceType(d.deviceTypeIdentifier)}, ${d.runtime}, ${d.state})`,
+      )
+      .join(", ");
+    throw new Error(
+      `Multiple simulators match "${name}": ${details}. Delete the duplicates with \`xcrun simctl delete <udid>\` so only one remains.`,
+    );
+  }
+  const existing = matches[0];
+  if (!existing) return { name };
+  if (existing.isAvailable === false) {
+    throw new Error(
+      `Simulator "${existing.name}" (${existing.udid}) is unavailable (${existing.runtime}). Delete it with \`xcrun simctl delete ${existing.udid}\` and rerun.`,
+    );
+  }
+  if (expectedSpec) {
+    if (
+      requestedModel !== undefined &&
+      existing.deviceTypeIdentifier !== expectedSpec.type.identifier
+    ) {
+      throw new Error(
+        `Simulator "${existing.name}" (${existing.udid}) is ${formatDeviceType(existing.deviceTypeIdentifier)} on ${existing.runtime}, not "${expectedSpec.type.name}" (${expectedSpec.runtime.identifier}). Use another slot (e.g. \`agent-simulator udid 2 --model "${expectedSpec.type.name}"\`) or delete it with \`xcrun simctl delete ${existing.udid}\`.`,
+      );
+    }
+    if (requestedRuntime !== undefined && existing.runtime !== expectedSpec.runtime.identifier) {
+      throw new Error(
+        `Simulator "${existing.name}" (${existing.udid}) uses ${existing.runtime}, not ${expectedSpec.runtime.identifier}. Use another slot (e.g. \`agent-simulator udid 2 --runtime "${expectedSpec.runtime.identifier}"\`) or delete it with \`xcrun simctl delete ${existing.udid}\`.`,
+      );
+    }
+  }
+  return { name, existing };
+}
+
+function listRuntimes(): SimulatorRuntime[] {
+  if (!hasSimctl())
+    throw new Error(
+      "This Mac has no Xcode, so it cannot create an iOS simulator. Install Xcode and run `sudo xcode-select -s /Applications/Xcode.app`, or run this on a Mac that has it.",
+    );
+  const { runtimes } = JSON.parse(simctl("list", "runtimes", "--json")) as {
+    runtimes: SimulatorRuntime[];
+  };
+  return runtimes;
+}
+
 /** The worktree's simulator, created on the newest iOS runtime as the asked model or its newest iPhone Pro when missing. */
 export async function ensure(
   { root: worktree, linked }: Checkout,
   n?: number,
   dryRun = false,
   model?: string,
+  runtime?: string,
 ) {
+  if (n !== undefined && (!Number.isInteger(n) || n < 1)) {
+    throw new Error(
+      `Simulator slot must be a positive integer, got "${n}". Example: agent-simulator udid 2`,
+    );
+  }
   const all = devices();
   const takenByOther = (device: Device) => {
     const claimed = owner(device)?.worktree;
     return Boolean(claimed && claimed !== worktree && existsSync(join(claimed, ".git")));
   };
-  // Worktree directories repeat across projects (two `agent-migrate` checkouts), so a name another live worktree holds
-  // gets a suffix from this worktree's path.
-  let name = simulatorName(worktree, n);
-  const clash = all.find((device) => device.name === name && isPhone(device));
-  if (clash && takenByOther(clash)) name = `${name}-${Bun.hash(worktree).toString(36).slice(0, 6)}`;
-  const existing = all.find(
-    (device) => device.name === name && isPhone(device) && !takenByOther(device),
-  );
+  const explicitSpec =
+    model !== undefined || runtime !== undefined
+      ? selectSimulatorSpec(listRuntimes(), { model, runtime })
+      : undefined;
+  const { name, existing } = selectExistingSimulator(all, {
+    name: simulatorName(worktree, n),
+    worktree,
+    isTakenByOther: takenByOther,
+    expectedSpec: explicitSpec,
+    requestedModel: model,
+    requestedRuntime: runtime,
+  });
+  const spec = existing ? undefined : (explicitSpec ?? selectSimulatorSpec(listRuntimes()));
   // T3's device hub hides simulators without a usage timestamp, even by explicit UDID.
   const firstBoot =
     !existing || (existing.state === "Shutdown" && !existing.lastUsedAt && !existing.lastBootedAt);
   if (dryRun) {
-    if (!existing) console.error(`Would create simulator ${name}.`);
+    if (spec) {
+      console.error(
+        `Would create simulator ${name} (${spec.type.name}, ${spec.runtime.identifier}).`,
+      );
+    }
     if (linked) console.error(`Would claim ${name} for ${worktree}.`);
     if (firstBoot) console.error(`Would boot ${name} for T3 Code.`);
     return existing?.udid;
   }
 
-  const device = existing ?? createSimulator(name, model);
+  const device = existing ?? createSimulator(name, spec!);
   // The main checkout never claims, so gc leaves the owner's own simulators alone.
   if (linked) claim(device, worktree);
   if (firstBoot) {
@@ -295,46 +526,9 @@ export async function ensure(
   return device.udid;
 }
 
-function createSimulator(name: string, model?: string): Device {
-  if (!hasSimctl())
-    throw new Error(
-      "This Mac has no Xcode, so it cannot create an iOS simulator. Install Xcode and run `sudo xcode-select -s /Applications/Xcode.app`, or run this on a Mac that has it.",
-    );
-  const { runtimes } = JSON.parse(simctl("list", "runtimes", "--json")) as {
-    runtimes: {
-      identifier: string;
-      version: string;
-      platform: string;
-      isAvailable: boolean;
-      supportedDeviceTypes: { identifier: string; name: string }[];
-    }[];
-  };
-  const runtime = runtimes
-    .filter((r) => r.isAvailable && r.platform === "iOS")
-    .sort((a, b) =>
-      Bun.semver.order(
-        `${a.version}.0`.split(".").slice(0, 3).join("."),
-        `${b.version}.0`.split(".").slice(0, 3).join("."),
-      ),
-    )
-    .at(-1);
-  if (!runtime)
-    throw new Error("No iOS simulator runtime is installed. Add one in Xcode settings.");
-  const pro = runtime.supportedDeviceTypes
-    .map((type) => ({ type, model: Number(type.name.match(/^iPhone (\d+) Pro$/)?.[1]) }))
-    .filter((entry) => entry.model)
-    .sort((a, b) => a.model - b.model)
-    .at(-1)?.type;
-  const asked = model && runtime.supportedDeviceTypes.find((type) => type.name === model);
-  if (model && !asked)
-    throw new Error(
-      `iOS ${runtime.version} has no "${model}". It has: ${runtime.supportedDeviceTypes.map((type) => type.name).join(", ")}.`,
-    );
-  const type =
-    asked || pro || runtime.supportedDeviceTypes.find((type) => type.name.startsWith("iPhone"));
-  if (!type) throw new Error(`The ${runtime.identifier} runtime has no iPhone device type.`);
-  const udid = simctl("create", name, type.identifier, runtime.identifier);
-  console.error(`Created simulator ${name} (${type.name}, iOS ${runtime.version}).`);
+function createSimulator(name: string, spec: SimulatorSpec): Device {
+  const udid = simctl("create", name, spec.type.identifier, spec.runtime.identifier);
+  console.error(`Created simulator ${name} (${spec.type.name}, ${spec.runtime.identifier}).`);
   const created = devices().find((device) => device.udid === udid);
   if (!created) throw new Error(`simctl created ${name} but does not list it.`);
   return created;

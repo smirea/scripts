@@ -165,8 +165,15 @@ function selectTarget(all: Target[]): Target {
     const matches = ranked.filter(target => requested === "simulator" ? target.kind === "simulator"
         : target.id.toLowerCase() === requested.toLowerCase() || target.name.toLowerCase() === requested.toLowerCase());
     if (!matches.length) throw new Error(`No matching target: ${requested}. Use ${runCommand} --targets.`);
-    if (matches.length > 1 && requested !== "simulator" && matches.some(target => target.kind === "device")) {
-        throw new Error(`Multiple targets named ${requested}. Use an identifier from ${runCommand} --targets.`);
+    if (matches.length > 1 && requested !== "simulator") {
+        const tied = matches.filter(target =>
+            target.kind === matches[0].kind &&
+            target.state === matches[0].state &&
+            target.runtime === matches[0].runtime,
+        );
+        if (matches.some(target => target.kind === "device") || tied.length > 1) {
+            throw new Error(`Multiple targets named ${requested}. Use an identifier from ${runCommand} --targets.`);
+        }
     }
     return matches[0];
 }
@@ -311,12 +318,18 @@ async function pairWatch(target: Target) {
         await command(["xcrun", "simctl", "pair_activate", own[0].id], true);
         return;
     }
-    const runtime = (JSON.parse(await command(["xcrun", "simctl", "list", "runtimes", "--json"], true)).runtimes as any[])
-        .filter(runtime => runtime.platform === "watchOS" && runtime.isAvailable)
-        .sort((a, b) => b.version.localeCompare(a.version, undefined, { numeric: true }))[0];
+    const watchRuntimes = (JSON.parse(await command(["xcrun", "simctl", "list", "runtimes", "--json"], true)).runtimes as any[])
+        .filter(runtime => runtime.platform === "watchOS" && runtime.isAvailable && runtime.supportedDeviceTypes?.length);
+    if (!watchRuntimes.length) throw new Error("No watchOS simulator runtime. Add one in Xcode's settings.");
+    const semver = (version: string) => `${version}.0.0`.split(".").slice(0, 3).join(".");
+    watchRuntimes.sort((a, b) => Bun.semver.order(semver(b.version), semver(a.version)));
+    const newest = watchRuntimes.filter(runtime => Bun.semver.order(semver(runtime.version), semver(watchRuntimes[0].version)) === 0);
+    if (newest.length > 1) {
+        throw new Error(`Multiple watchOS ${newest[0].version} runtimes are available (${newest.map(runtime => runtime.identifier).join(", ")}); cannot pick a watch runtime unambiguously.`);
+    }
+    const runtime = newest[0];
     // Each runtime lists its device types newest first.
-    const model = runtime?.supportedDeviceTypes?.[0];
-    if (!model) throw new Error("No watchOS simulator runtime. Add one in Xcode's settings.");
+    const model = runtime.supportedDeviceTypes[0];
     const watch = (await command(["xcrun", "simctl", "create", `${target.name} Watch`, model.identifier, runtime.identifier], true)).trim();
     await command(["xcrun", "simctl", "pair", watch, target.id], true);
     console.log(`Paired ${model.name} (${runtime.name}) with ${target.name}.`);
