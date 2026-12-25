@@ -1,5 +1,6 @@
 import { EmailMessage } from "cloudflare:email";
 import PostalMime, { addressParser, type Address, type Email } from "postal-mime";
+import { sha256 } from "./hash";
 import { authenticatedAddress, authenticatedForwarder, gmailForwardingRequester } from "./sender";
 
 function addresses(list: Address[] = []): string {
@@ -145,11 +146,7 @@ export async function deliverChannel(
 
   let reason: string;
   try {
-    const digest = await crypto.subtle.digest(
-      "SHA-256",
-      email.messageId ? new TextEncoder().encode(email.messageId) : raw,
-    );
-    const id = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    const id = await sha256(email.messageId || raw);
     const data = new FormData();
     data.set(
       "email",

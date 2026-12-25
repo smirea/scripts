@@ -1,5 +1,6 @@
 import PostalMime from "postal-mime";
 import { deliverChannel } from "./channel";
+import { sha256 } from "./hash";
 import { inboxes, type Inbox } from "./inboxes";
 
 interface Env {
@@ -30,6 +31,16 @@ interface GmailForwardedPart extends ForwardedHeaders {
 
 type ParsedEmail = Awaited<ReturnType<typeof PostalMime.parse>>;
 type ParsedAttachments = NonNullable<ParsedEmail["attachments"]>;
+
+interface IncomingEmail {
+  raw: ArrayBuffer;
+  parsed: ParsedEmail;
+  fromAddr: string;
+  toAddr: string;
+  receivedAt: string;
+  subject: string | null;
+  headers: Headers;
+}
 
 interface StoredEmailInput {
   id: string;
@@ -241,15 +252,7 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
-async function buildEmailsToStore(input: {
-  raw: ArrayBuffer;
-  parsed: ParsedEmail;
-  fromAddr: string;
-  toAddr: string;
-  receivedAt: string;
-  subject: string | null;
-  headers: Headers;
-}): Promise<StoredEmailInput[]> {
+async function buildEmailsToStore(input: IncomingEmail): Promise<StoredEmailInput[]> {
   const text = input.parsed.text || null;
   const html = input.parsed.html || null;
   const bodyText = text || htmlToText(html || "");
@@ -290,21 +293,13 @@ async function buildEmailsToStore(input: {
 }
 
 async function buildGmailForwardedEmails(
-  input: {
-    raw: ArrayBuffer;
-    parsed: ParsedEmail;
-    fromAddr: string;
-    toAddr: string;
-    receivedAt: string;
-    subject: string | null;
-    headers: Headers;
-  },
+  input: IncomingEmail,
   conversation: GmailForwardedConversation,
 ): Promise<StoredEmailInput[]> {
   const sourceHeaders = headersToObject(input.headers);
   const normalizedConversationSubject = normalizeSubject(conversation.subject || input.subject);
   const sourceMessageId = input.headers.get("message-id");
-  const sourceHash = await sha256Bytes(input.raw);
+  const sourceHash = await sha256(input.raw);
   const threadSeed = normalizedConversationSubject || sourceMessageId || sourceHash;
   const threadKey = `gmail-forwarded:${await sha256(threadSeed)}`;
   const threadBasis = "gmail-forwarded-conversation";
@@ -616,7 +611,7 @@ function parseGmailForwardedPart(lines: string[]): Omit<GmailForwardedPart, "ind
     to: cleanForwardedHeader(headers.to),
     date: cleanForwardedHeader(headers.date),
     subject: cleanForwardedHeader(headers.subject),
-    text: trimText(lines.slice(bodyStart).join("\n")),
+    text: lines.slice(bodyStart).join("\n").trim(),
   };
 }
 
@@ -665,10 +660,6 @@ function trimBlockLines(lines: string[]): string[] {
   return lines.slice(start, end);
 }
 
-function trimText(text: string): string {
-  return text.replace(/^\s+|\s+$/g, "");
-}
-
 function normalizeLineEndings(text: string): string {
   return text.replace(/\r\n?/g, "\n");
 }
@@ -711,7 +702,7 @@ async function buildRegularDedupeKey(input: {
   const messageId = input.headers.get("message-id");
   if (messageId) return `message-id:${messageId.trim().toLowerCase()}`;
 
-  const rawHash = await sha256Bytes(input.raw);
+  const rawHash = await sha256(input.raw);
   return [
     "raw",
     input.fromAddr.trim().toLowerCase(),
@@ -874,16 +865,6 @@ function clampLimit(value: string | null): number {
   const parsed = Number(value || 50);
   if (!Number.isFinite(parsed)) return 50;
   return Math.min(100, Math.max(1, Math.trunc(parsed)));
-}
-
-async function sha256(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-async function sha256Bytes(value: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", value);
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function json(body: unknown, status = 200): Response {
