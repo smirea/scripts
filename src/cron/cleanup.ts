@@ -6,7 +6,6 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  readSync,
   realpathSync,
   statSync,
   writeFileSync,
@@ -26,7 +25,7 @@ import { cleanRepoBuildCaches, isPathStale } from "../utils/worktreeCache";
 import { allocated, human, LOG_FILE, needsPerson, STATE_DIR, type Step } from "./steps";
 import { backupExclusions } from "./backupExclusions";
 import { backupT3Conversations } from "./t3Backup";
-import { cleanT3Userdata } from "./t3Userdata";
+import { cleanT3Userdata, trimOversizedFile } from "./t3Userdata";
 
 const home = homedir();
 const TRASH = path.join(home, ".Trash");
@@ -43,8 +42,6 @@ const SIMULATOR_GC_LOG = path.join(home, "Library/Logs/agent-simulator-gc.log");
 const REPO_CONTAINERS_STATE = path.join(home, "code/.repo-containers");
 const PACKAGE_STAMP = path.join(STATE_DIR, "last-package-prune");
 const WEEK_MS = 7 * 24 * 60 * 60_000;
-const LOG_LIMIT = 20 * 1024 * 1024;
-const LOG_KEEP = 2 * 1024 * 1024;
 const BLOATED_CONTAINER = 4 * 1024 * 1024 * 1024;
 
 export const CLEANUP_STEPS: Step[] = [
@@ -57,11 +54,11 @@ export const CLEANUP_STEPS: Step[] = [
   { name: "repo containers", action: containers },
   {
     name: "logs",
-    action: (dryRun) => [
-      ...trimLogs(CONTAINER_LOGS, dryRun),
-      ...trimLog(LOG_FILE, dryRun),
-      ...trimLog(SIMULATOR_GC_LOG, dryRun),
-    ],
+    action: (dryRun) =>
+      [...logFiles(CONTAINER_LOGS), LOG_FILE, SIMULATOR_GC_LOG].flatMap(
+        // launchd opens StandardOutPath for appending, so a log it is writing can be cut in place.
+        (file) => trimOversizedFile(file, dryRun) ?? [],
+      ),
   },
   { name: "/tmp", action: (dryRun) => removeStale(TMP, dryRun) },
   { name: "xcode derived data", action: (dryRun) => removeStale(DERIVED_DATA, dryRun) },
@@ -122,28 +119,11 @@ function containers(dryRun: boolean): string[] {
   return report;
 }
 
-function trimLogs(dir: string, dryRun: boolean): string[] {
+function logFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
     .filter((name) => name.endsWith(".log"))
-    .flatMap((name) => trimLog(path.join(dir, name), dryRun));
-}
-
-// launchd opens StandardOutPath for appending, so a log it is writing can be cut in place.
-function trimLog(file: string, dryRun: boolean): string[] {
-  if (!existsSync(file)) return [];
-  const bytes = statSync(file).size;
-  if (bytes <= LOG_LIMIT) return [];
-  if (!dryRun) {
-    const tail = Buffer.alloc(LOG_KEEP);
-    const fd = openSync(file, "r");
-    readSync(fd, tail, 0, LOG_KEEP, bytes - LOG_KEEP);
-    closeSync(fd);
-    writeFileSync(file, tail);
-  }
-  return [
-    `${dryRun ? "would trim" : "trimmed"} ${file} from ${human(bytes)} to its last ${human(LOG_KEEP)}`,
-  ];
+    .map((name) => path.join(dir, name));
 }
 
 function packageCaches(dryRun: boolean): string[] {

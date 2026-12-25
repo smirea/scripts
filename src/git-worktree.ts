@@ -25,7 +25,6 @@ interface WorktreeEntry {
 }
 
 interface RepoInfo {
-  currentWorktree?: string;
   currentWorktreeEntry?: WorktreeEntry;
   mainWorktree: WorktreeEntry;
   worktrees: WorktreeEntry[];
@@ -119,14 +118,12 @@ function getRepoInfo(): RepoInfo {
   const mainWorktree = worktrees.find((entry) => entry.isMain) ?? worktrees[0];
   mainWorktree.isMain = true;
   const currentWorktreeEntry = resolveCurrentWorktreeEntry(worktrees);
-  const currentWorktree = currentWorktreeEntry?.path;
   const repoName = path.basename(mainWorktree.path);
   const worktreesRoot = path.join(home, "worktrees");
   for (const entry of worktrees) {
     entry.managed = isManagedWorktree(worktreesRoot, repoName, entry);
   }
   return {
-    currentWorktree,
     currentWorktreeEntry,
     mainWorktree,
     worktrees,
@@ -270,7 +267,7 @@ async function selectWorktreeInteractive(info: RepoInfo): Promise<string> {
   const selected = await select({
     message: "Select a worktree",
     options,
-    initialValue: info.currentWorktree,
+    initialValue: info.currentWorktreeEntry?.path,
     output: process.stderr,
   });
   if (isCancel(selected)) {
@@ -420,20 +417,12 @@ function switchToWorktreeShell(worktreePath: string): void {
 
 function removeWorktree(info: RepoInfo, branch?: string): void {
   const normalizedBranch = branch?.trim();
-  if (!normalizedBranch) {
-    const current = info.currentWorktreeEntry;
-    if (!current || current.isMain) {
-      throw new Error("Branch name is required when current directory is not a linked worktree.");
-    }
-    const cdTarget = resolvePostRemoveCdTarget(info, current);
-    runCommand("git", ["worktree", "remove", "--force", current.path], {
-      cwd: info.mainWorktree.path,
-      stdio: "inherit",
-    });
-    console.log(cdTarget);
-    return;
+  const entry = normalizedBranch
+    ? findWorktreeByBranch(info, normalizedBranch)
+    : info.currentWorktreeEntry;
+  if (!normalizedBranch && (!entry || entry.isMain)) {
+    throw new Error("Branch name is required when current directory is not a linked worktree.");
   }
-  const entry = findWorktreeByBranch(info, normalizedBranch);
   if (!entry) {
     throw new Error(`No worktree found for branch ${normalizedBranch}.`);
   }
@@ -520,7 +509,7 @@ function formatWorktreeLabel(info: RepoInfo, entry: WorktreeEntry): string {
   if (entry.isMain) {
     tags.push("main");
   }
-  if (entry.path === info.currentWorktree) {
+  if (entry.path === info.currentWorktreeEntry?.path) {
     tags.push("current");
   }
   if (!entry.isMain && !entry.managed) {

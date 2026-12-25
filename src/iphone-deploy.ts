@@ -623,13 +623,8 @@ function pushApp(plan: AppPlan, device: Device) {
     path.join(buildDir, "Build/Products/Release-iphoneos"),
     project.scheme,
   );
-  const bundleId = runOrThrow(
-    "/usr/libexec/PlistBuddy",
-    ["-c", "Print :CFBundleIdentifier", path.join(appPath, "Info.plist")],
-    {
-      error: `No bundle identifier in ${tilde(appPath)}.`,
-    },
-  ).trim();
+  const bundleId = plistValue(path.join(appPath, "Info.plist"), "CFBundleIdentifier");
+  if (!bundleId) throw new Error(`No bundle identifier in ${tilde(appPath)}.`);
 
   const installLog = path.join(buildDir, "install.log");
   const install = task("install", bundleId, () => {

@@ -55,7 +55,7 @@ function pruneDirEntries(
   return { count, bytes };
 }
 
-function trimOversizedFile(
+export function trimOversizedFile(
   file: string,
   dryRun: boolean,
   limit = T3_LOG_LIMIT,
