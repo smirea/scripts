@@ -18,7 +18,15 @@ import path from "node:path";
 import { ClassicLevel } from "classic-level";
 
 import {
+  formatConciseDate,
+  formatLocalDateKey,
+  formatLocalIso,
+  type ConciseDateFormat,
+} from "./utils/date";
+import { asRecord, parseNumberLike, parseString } from "./utils/parse";
+import {
   OUTPUT_FORMATS,
+  addOutputOptions,
   formatDisplayNumber,
   parseOutputFormat,
   renderCsvRecords,
@@ -357,7 +365,6 @@ interface ResolvedWindow {
   endUnixSeconds: number;
 }
 
-type ConciseDateFormat = "iso" | "table" | "csv";
 const DAILY_OVERVIEW_VALUE_FORMATTERS = {
   weightKg: (value: unknown) => value,
   bodyFatPct: (value: unknown) => value,
@@ -407,27 +414,13 @@ function renderOutput(options: {
 function serializeReport(report: MacrofactorReport): Record<string, unknown> {
   return {
     ...report,
-    dailyOverview: report.dailyOverview,
     foods: report.foods.map((food) => ({
-      itemId: food.itemId,
-      title: food.title,
-      brandName: food.brandName,
-      source: food.source,
-      isCustom: food.isCustom,
-      kind: food.kind,
-      recipeId: food.recipeId,
-      firstConsumedAt: food.firstConsumedAt,
-      latestConsumedAt: food.latestConsumedAt,
-      serving: food.serving,
-      servingGrams: food.servingGrams,
+      ...food,
       nutrition: flattenNamedNutrients(food.nutrition),
     })),
     recipeBreakdown: report.recipeBreakdown.map((recipe) => ({
-      recipeId: recipe.recipeId,
-      name: recipe.name,
-      ingredients: [...recipe.ingredients],
+      ...recipe,
       nutrition: formatNutritionLines(recipe.nutrition),
-      consumed_on: [...recipe.consumed_on],
     })),
   };
 }
@@ -443,7 +436,7 @@ function toConciseRows(
       timestamp: Date.parse(food.latestConsumedAt),
       row: {
         date: parts.date,
-        time: parts.time.split(":").slice(0, 2).join(":"),
+        time: parts.time,
         name: food.title,
         serving: food.serving,
         servingGrams: food.servingGrams,
@@ -484,9 +477,11 @@ function renderFullCsv(report: MacrofactorReport, options?: { full?: boolean }):
   const sections = [
     {
       name: "daily_overview",
-      csv: renderCsvRecords(toDailyOverviewCsvRows(report), DAILY_OVERVIEW_COLUMNS, {
-        valueFormatters: DAILY_OVERVIEW_VALUE_FORMATTERS,
-      }),
+      csv: renderCsvRecords(
+        report.dailyOverview.map((row) => ({ ...row })),
+        DAILY_OVERVIEW_COLUMNS,
+        { valueFormatters: DAILY_OVERVIEW_VALUE_FORMATTERS },
+      ),
     },
     {
       name: "detailed_foods_day",
@@ -512,7 +507,7 @@ function toFullRows(
       timestamp: Date.parse(food.latestConsumedAt),
       base: {
         date: parts.date,
-        time: parts.time.split(":").slice(0, 2).join(":"),
+        time: parts.time,
         name: food.title,
         serving: food.serving,
         servingGrams: food.servingGrams,
@@ -563,7 +558,7 @@ function resolveWindow(options: {
 }
 
 async function runCli(): Promise<void> {
-  await createScript("macrofactor")
+  const parser = createScript("macrofactor")
     .option("days", {
       alias: ["d"],
       type: "number",
@@ -583,19 +578,8 @@ async function runCli(): Promise<void> {
       alias: ["l"],
       type: "number",
       describe: "Maximum number of foods to return",
-    })
-    .option("format", {
-      alias: ["f"],
-      type: "string",
-      choices: OUTPUT_FORMATS,
-      default: "table",
-      describe: "Output format",
-    })
-    .option("output", {
-      alias: ["o"],
-      type: "string",
-      describe: "Write output to this file path",
-    })
+    });
+  await addOutputOptions(parser, OUTPUT_FORMATS)
     .option("pretty", {
       type: "boolean",
       default: true,
@@ -1076,28 +1060,6 @@ function setByCodeValue(target: Record<string, number>, code: string, value: num
   }
 }
 
-function parseNumberLike(value: unknown): number | null {
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? value : null;
-  }
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-function parseString(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
-  return value as Record<string, unknown>;
-}
-
 function listFetchDateKeys(window: ResolvedWindow): string[] {
   const startDate = new Date(window.startUnixSeconds * 1000);
   startDate.setDate(startDate.getDate() - 1);
@@ -1370,32 +1332,7 @@ function renderTable(report: MacrofactorReport, options: { full: boolean }): voi
       : toConciseRows(report, { dateFormat: "table" }),
   );
   process.stdout.write("\nRecipe / Meal Breakdown\n");
-  renderTableRecords(
-    report.recipeBreakdown.map((recipe) => ({
-      name: recipe.name,
-      ingredients: recipe.ingredients.join("\n"),
-      nutrition: formatNutritionLines(recipe.nutrition).join("\n"),
-      consumed_on: recipe.consumed_on.join(", "),
-    })),
-  );
-}
-
-function toDailyOverviewCsvRows(report: MacrofactorReport): Record<string, CsvValue>[] {
-  return report.dailyOverview.map((row) => ({
-    date: row.date,
-    weightKg: row.weightKg,
-    bodyFatPct: row.bodyFatPct,
-    calories: row.calories,
-    carbs: row.carbs,
-    protein: row.protein,
-    fat: row.fat,
-    fiber: row.fiber,
-    goal_calories: row.goal_calories,
-    goal_protein: row.goal_protein,
-    goal_carbs: row.goal_carbs,
-    goal_fat: row.goal_fat,
-    foods_logged: row.foods_logged,
-  }));
+  renderTableRecords(toRecipeBreakdownCsvRows(report));
 }
 
 function toRecipeBreakdownCsvRows(report: MacrofactorReport): Record<string, CsvValue>[] {
@@ -1476,73 +1413,14 @@ function getDateTimeParts(
     return { date: "", time: "" };
   }
   return {
-    date: formatDate(timestamp, dateFormat),
+    date: formatConciseDate(timestamp, dateFormat),
     time: formatTime(timestamp),
   };
 }
 
-const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
-const MONTHS_LONG = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December",
-] as const;
-
-function formatDate(timestamp: number, format: ConciseDateFormat): string {
-  const d = new Date(timestamp);
-  if (format === "iso") {
-    return formatLocalDateKey(d);
-  }
-  if (format === "csv") {
-    const dd = pad2(d.getDate());
-    const mm = pad2(d.getMonth() + 1);
-    const yyyy = String(d.getFullYear());
-    return `${dd}.${mm}.${yyyy}`;
-  }
-  const weekday = WEEKDAYS_SHORT[d.getDay()] ?? "";
-  const month = MONTHS_LONG[d.getMonth()] ?? "";
-  const day = formatOrdinal(d.getDate());
-  return `${weekday} ${month} ${day}`.trim();
-}
-
 function formatTime(timestamp: number): string {
   const d = new Date(timestamp);
-  const hours = pad2(d.getHours());
-  const minutes = pad2(d.getMinutes());
-  const seconds = pad2(d.getSeconds());
-  return `${hours}:${minutes}:${seconds}`;
-}
-
-function formatLocalIso(timestamp: number): string {
-  const d = new Date(timestamp);
-  const year = String(d.getFullYear());
-  const month = pad2(d.getMonth() + 1);
-  const day = pad2(d.getDate());
-  const hours = pad2(d.getHours());
-  const minutes = pad2(d.getMinutes());
-  const seconds = pad2(d.getSeconds());
-  const offsetMinutes = -d.getTimezoneOffset();
-  const sign = offsetMinutes >= 0 ? "+" : "-";
-  const absoluteOffsetMinutes = Math.abs(offsetMinutes);
-  const offsetHours = pad2(Math.floor(absoluteOffsetMinutes / 60));
-  const offsetRemainderMinutes = pad2(absoluteOffsetMinutes % 60);
-  return `${year}-${month}-${day}T${hours}:${minutes}:${seconds}${sign}${offsetHours}:${offsetRemainderMinutes}`;
-}
-
-function formatLocalDateKey(date: Date): string {
-  const year = String(date.getFullYear());
-  const month = pad2(date.getMonth() + 1);
-  const day = pad2(date.getDate());
-  return `${year}-${month}-${day}`;
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
 function pad2(value: number): string {
@@ -1569,20 +1447,6 @@ function listDateKeysBetween(startTimestampMs: number, endTimestampMs: number): 
   }
 
   return dateKeys;
-}
-
-function formatOrdinal(value: number): string {
-  if (!Number.isFinite(value)) {
-    return "";
-  }
-  const abs = Math.abs(Math.trunc(value));
-  const mod100 = abs % 100;
-  if (mod100 >= 11 && mod100 <= 13) {
-    return `${abs}th`;
-  }
-  const mod10 = abs % 10;
-  const suffix = mod10 === 1 ? "st" : mod10 === 2 ? "nd" : mod10 === 3 ? "rd" : "th";
-  return `${abs}${suffix}`;
 }
 
 function flattenNamedNutrients(
@@ -1773,14 +1637,6 @@ async function ensureMacroFactorCacheFresh(
   const wasRunning = isMacroFactorRunning();
   const hadVisibleWindow = wasRunning && getMacroFactorWindowFrame() != null;
 
-  if (options.appMode === "none") {
-    if (wasRunning) {
-      await waitForCacheStable(cacheDir);
-      return true;
-    }
-    return false;
-  }
-
   const appRefreshStale = isMacroFactorAppRefreshStale(syncState, currentCache);
   const warmedRangeCoversRequest =
     !appRefreshStale && isMacroFactorCacheWarmForDateKeys(syncState, options.dateKeys);
@@ -1788,10 +1644,11 @@ async function ensureMacroFactorCacheFresh(
     ? []
     : listMissingFoodDateKeys(options.dateKeys, options.userPath, options.documents);
   const shouldOpen =
-    options.appMode === "open" ||
-    !options.userPath ||
-    appRefreshStale ||
-    missingFoodDateKeys.length > 0;
+    options.appMode !== "none" &&
+    (options.appMode === "open" ||
+      !options.userPath ||
+      appRefreshStale ||
+      missingFoodDateKeys.length > 0);
 
   if (!shouldOpen) {
     if (wasRunning) {
@@ -1836,19 +1693,12 @@ async function ensureMacroFactorCacheFresh(
 
 function buildCacheSyncState(dateKeys: string[], timestampMs: number): CacheSyncState {
   const timestamp = formatLocalIso(timestampMs);
-  const state: CacheSyncState = {
+  return {
     refreshedAt: timestamp,
     appOpenedAt: timestamp,
+    warmedStartDate: dateKeys[0],
+    warmedEndDate: dateKeys.at(-1),
   };
-  const warmedStartDate = dateKeys[0];
-  const warmedEndDate = dateKeys.at(-1);
-  if (warmedStartDate) {
-    state.warmedStartDate = warmedStartDate;
-  }
-  if (warmedEndDate) {
-    state.warmedEndDate = warmedEndDate;
-  }
-  return state;
 }
 
 function listMissingFoodDateKeys(

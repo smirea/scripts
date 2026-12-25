@@ -79,3 +79,68 @@ function parseUtcOffsetMinutes(value: string | null | undefined): number | null 
   const minutes = Number(match[3]);
   return sign * (hours * 60 + minutes);
 }
+
+export type ConciseDateFormat = "iso" | "table" | "csv";
+
+const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const MONTHS_LONG = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+] as const;
+
+/** Local calendar date: `2026-05-01`, `01.05.2026` (csv) or `Fri May 1st` (table). */
+export function formatConciseDate(timestamp: number, format: ConciseDateFormat): string {
+  const d = new Date(timestamp);
+  if (format === "iso") {
+    return formatLocalDateKey(d);
+  }
+  if (format === "csv") {
+    return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${d.getFullYear()}`;
+  }
+  const weekday = WEEKDAYS_SHORT[d.getDay()] ?? "";
+  const month = MONTHS_LONG[d.getMonth()] ?? "";
+  const day = formatOrdinal(d.getDate());
+  return `${weekday} ${month} ${day}`.trim();
+}
+
+export function formatLocalIso(timestamp: number): string {
+  const d = new Date(timestamp);
+  const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  const offsetMinutes = -d.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absoluteOffsetMinutes = Math.abs(offsetMinutes);
+  const offset = `${pad2(Math.floor(absoluteOffsetMinutes / 60))}:${pad2(absoluteOffsetMinutes % 60)}`;
+  return `${formatLocalDateKey(d)}T${time}${sign}${offset}`;
+}
+
+export function formatLocalDateKey(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function formatOrdinal(value: number): string {
+  if (!Number.isFinite(value)) {
+    return "";
+  }
+  const abs = Math.abs(Math.trunc(value));
+  const mod100 = abs % 100;
+  if (mod100 >= 11 && mod100 <= 13) {
+    return `${abs}th`;
+  }
+  const mod10 = abs % 10;
+  const suffix = mod10 === 1 ? "st" : mod10 === 2 ? "nd" : mod10 === 3 ? "rd" : "th";
+  return `${abs}${suffix}`;
+}

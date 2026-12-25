@@ -4,7 +4,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import env from "./env";
+import { formatConciseDate, formatLocalIso, type ConciseDateFormat } from "./utils/date";
+import { asRecord, parseNumberLike, parseString } from "./utils/parse";
 import {
+  addOutputOptions,
   OUTPUT_FORMATS,
   parseOutputFormat,
   renderCsvRecords,
@@ -14,6 +17,7 @@ import {
 } from "./utils/output";
 import {
   createLocalProgram,
+  KG_TO_LB,
   logWorkouts,
   readLocalWorkoutsSnapshot,
   type WorkoutLogDefinition,
@@ -27,7 +31,6 @@ const TOKEN_REFRESH_MARGIN_MS = 60_000;
 const MICROS_PER_SECOND = 1_000_000;
 const SECONDS_PER_DAY = 24 * 60 * 60;
 const WORKOUT_HISTORY_PAGE_SIZE = 200;
-const KG_TO_LB = 2.2046226218;
 const DISPLAY_LOCALE = "en-US";
 const CURRENT_TIMEZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || "local";
 const FIREBASE_AUTH_CONFIGS = [
@@ -359,8 +362,6 @@ interface PreparedWorkoutSession {
   startTimestampMs: number | null;
 }
 
-type ConciseDateFormat = "iso" | "table" | "csv";
-
 if (import.meta.main) {
   void runCli();
 }
@@ -372,43 +373,33 @@ async function runCli(): Promise<void> {
         "$0",
         "List workout history",
         (builder) =>
-          builder
-            .option("days", {
-              alias: ["d"],
-              type: "number",
-              default: 30,
-              describe: "Lookback window in days when --start is not set",
-            })
-            .option("start", {
-              type: "string",
-              describe: "Start date/time in ISO format (e.g. 2026-02-01 or 2026-02-01T00:00:00Z)",
-            })
-            .option("end", {
-              type: "string",
-              describe: "End date/time in ISO format",
-            })
-            .option("limit", {
-              alias: ["l"],
-              type: "number",
-              describe: "Maximum number of workouts to return",
-            })
-            .option("format", {
-              alias: ["f"],
-              type: "string",
-              choices: OUTPUT_FORMATS,
-              default: "table",
-              describe: "Output format",
-            })
-            .option("output", {
-              alias: ["o"],
-              type: "string",
-              describe: "Write output to this file path",
-            })
-            .option("pretty", {
-              type: "boolean",
-              default: true,
-              describe: "Pretty-print JSON output",
-            }),
+          addOutputOptions(
+            builder
+              .option("days", {
+                alias: ["d"],
+                type: "number",
+                default: 30,
+                describe: "Lookback window in days when --start is not set",
+              })
+              .option("start", {
+                type: "string",
+                describe: "Start date/time in ISO format (e.g. 2026-02-01 or 2026-02-01T00:00:00Z)",
+              })
+              .option("end", {
+                type: "string",
+                describe: "End date/time in ISO format",
+              })
+              .option("limit", {
+                alias: ["l"],
+                type: "number",
+                describe: "Maximum number of workouts to return",
+              }),
+            OUTPUT_FORMATS,
+          ).option("pretty", {
+            type: "boolean",
+            default: true,
+            describe: "Pretty-print JSON output",
+          }),
         runWorkoutHistoryCommand,
       )
       .command<CreateProgramCommandArgs>(
@@ -489,7 +480,7 @@ async function runWorkoutHistoryCommand(args: WorkoutHistoryCommandArgs): Promis
         WORKOUT_HISTORY_PAGE_SIZE,
       ),
     ]);
-    const activeProgramId = parseOptionalString(profileDocument?.activeProgramId);
+    const activeProgramId = parseString(profileDocument?.activeProgramId);
     activeProgramDocument = activeProgramId
       ? await client.getUserDocument(
           `trainingProgram/${activeProgramId}`,
@@ -506,7 +497,7 @@ async function runWorkoutHistoryCommand(args: WorkoutHistoryCommandArgs): Promis
     const snapshot = await readLocalWorkoutsSnapshot();
     profileDocument = snapshot.profile;
     historyDocuments = snapshot.history;
-    const activeProgramId = parseOptionalString(profileDocument?.activeProgramId);
+    const activeProgramId = parseString(profileDocument?.activeProgramId);
     activeProgramDocument =
       snapshot.programs.find((program) => program.id === activeProgramId)?.data ?? null;
   }
@@ -550,7 +541,7 @@ async function runLogWorkoutCommand(args: LogWorkoutCommandArgs): Promise<void> 
 
 function parseWorkoutLogDefinition(value: unknown): WorkoutLogDefinition {
   const input = asRecord(value);
-  const program = parseOptionalString(input?.program);
+  const program = parseString(input?.program);
   if (!input || !program || !Array.isArray(input.workouts) || input.workouts.length === 0) {
     throw new Error("Workout log must include a program and at least one workout.");
   }
@@ -559,7 +550,7 @@ function parseWorkoutLogDefinition(value: unknown): WorkoutLogDefinition {
     program,
     workouts: input.workouts.map((workoutValue, workoutIndex) => {
       const workout = asRecord(workoutValue);
-      const name = parseOptionalString(workout?.name);
+      const name = parseString(workout?.name);
       if (
         !workout ||
         !name ||
@@ -568,7 +559,7 @@ function parseWorkoutLogDefinition(value: unknown): WorkoutLogDefinition {
       ) {
         throw new Error(`Workout ${workoutIndex + 1} must include a name and exercises.`);
       }
-      const startTime = parseOptionalString(workout.startTime);
+      const startTime = parseString(workout.startTime);
       if (startTime && Number.isNaN(Date.parse(startTime))) {
         throw new Error(`${name} startTime must be a valid ISO date/time.`);
       }
@@ -587,7 +578,7 @@ function parseWorkoutLogDefinition(value: unknown): WorkoutLogDefinition {
             throw new Error(`${name} exercise ${exerciseIndex + 1} must include sets.`);
           }
           return {
-            name: parseOptionalString(exercise.name) ?? undefined,
+            name: parseString(exercise.name) ?? undefined,
             sets: exercise.sets.map((setValue, setIndex) => {
               const set = asRecord(setValue);
               if (!set) {
@@ -700,7 +691,7 @@ export function parseProgramDefinition(value: unknown): ProgramDefinition {
     throw new Error("Program definition must be a JSON object.");
   }
 
-  const name = parseOptionalString(input.name);
+  const name = parseString(input.name);
   if (!name) {
     throw new Error("Program definition must include a non-empty name.");
   }
@@ -712,9 +703,9 @@ export function parseProgramDefinition(value: unknown): ProgramDefinition {
   return {
     name,
     cycles,
-    deload: parseOptionalString(input.deload) ?? "None",
-    color: parseOptionalString(input.color) ?? "Yellow",
-    icon: parseOptionalString(input.icon) ?? "Extension",
+    deload: parseString(input.deload) ?? "None",
+    color: parseString(input.color) ?? "Yellow",
+    icon: parseString(input.icon) ?? "Extension",
     days: input.days.map((day, dayIndex) => parseProgramDay(day, dayIndex)),
   };
 }
@@ -725,7 +716,7 @@ function parseProgramDay(value: unknown, dayIndex: number): ProgramDayDefinition
     throw new Error(`Day ${dayIndex + 1} must be a JSON object.`);
   }
 
-  const name = parseOptionalString(input.name);
+  const name = parseString(input.name);
   if (!name) {
     throw new Error(`Day ${dayIndex + 1} must include a non-empty name.`);
   }
@@ -769,7 +760,7 @@ function parseProgramExercise(
     throw new Error(`${dayName} exercise ${exerciseIndex + 1} must be a JSON object.`);
   }
 
-  const name = parseOptionalString(input.name);
+  const name = parseString(input.name);
   if (!name) {
     throw new Error(`${dayName} exercise ${exerciseIndex + 1} must include a non-empty name.`);
   }
@@ -779,8 +770,8 @@ function parseProgramExercise(
 
   return {
     name,
-    exerciseId: parseOptionalString(input.exerciseId),
-    notes: parseOptionalString(input.notes),
+    exerciseId: parseString(input.exerciseId),
+    notes: parseString(input.notes),
     sets: input.sets.map((set, setIndex) =>
       parseProgramSet(set, `${dayName}: ${name} set ${setIndex + 1}`),
     ),
@@ -1066,7 +1057,7 @@ function parseWorkoutProfile(document: Record<string, unknown> | null): WorkoutP
 
   const exerciseConfigs = asRecord(document.userExerciseConfigs);
   return {
-    activeProgramId: parseOptionalString(document.activeProgramId),
+    activeProgramId: parseString(document.activeProgramId),
     userExerciseConfigCount: exerciseConfigs ? Object.keys(exerciseConfigs).length : 0,
     settings,
   };
@@ -1083,9 +1074,9 @@ function parseTrainingProgram(
   const days = Array.isArray(document.days) ? document.days : [];
   return {
     id,
-    name: parseOptionalString(document.name),
-    color: parseOptionalString(document.color),
-    icon: parseOptionalString(document.icon),
+    name: parseString(document.name),
+    color: parseString(document.color),
+    icon: parseString(document.icon),
     numCycles: parseNumberLike(document.numCycles),
     runIndefinitely: parseBooleanLike(document.runIndefinitely),
     isPeriodized: parseBooleanLike(document.isPeriodized),
@@ -1114,7 +1105,7 @@ function collectWorkoutHistoryIds(value: unknown): string[] {
     for (const [key, child] of Object.entries(record)) {
       if (key === "workoutHistoryIds" && Array.isArray(child)) {
         for (const item of child) {
-          const id = parseOptionalString(item);
+          const id = parseString(item);
           if (id) {
             ids.add(id);
           }
@@ -1132,7 +1123,7 @@ function collectWorkoutHistoryIds(value: unknown): string[] {
 function parseWorkoutSession(document: FirestoreListedDocument): PreparedWorkoutSession {
   const source = parseWorkoutSource(document.data.workoutSource);
   const blocks = parseWorkoutBlocks(document.data.blocks);
-  const startTime = parseOptionalString(document.data.startTime);
+  const startTime = parseString(document.data.startTime);
   const startTimestampMs = startTime ? parseTimestamp(startTime) : null;
   const durationMicros = parseNumberLike(document.data.duration);
   const durationSeconds = microsToSeconds(durationMicros);
@@ -1142,15 +1133,15 @@ function parseWorkoutSession(document: FirestoreListedDocument): PreparedWorkout
     startTimestampMs,
     session: {
       id: document.id,
-      name: parseOptionalString(document.data.name),
+      name: parseString(document.data.name),
       startTime,
       startTimeLocal: startTimestampMs == null ? null : formatLocalIso(startTimestampMs),
       durationMicros,
       durationSeconds,
       durationMinutes: durationSeconds == null ? null : durationSeconds / 60,
-      gymId: parseOptionalString(document.data.gymId),
-      gymName: parseOptionalString(document.data.gymName),
-      gymIcon: parseOptionalString(document.data.gymIcon),
+      gymId: parseString(document.data.gymId),
+      gymName: parseString(document.data.gymName),
+      gymIcon: parseString(document.data.gymIcon),
       source,
       summary,
       blocks,
@@ -1165,12 +1156,12 @@ function parseWorkoutSource(value: unknown): WorkoutSource | null {
   }
 
   return {
-    runtimeType: parseOptionalString(record.runtimeType),
-    programId: parseOptionalString(record.programId),
-    programName: parseOptionalString(record.programName),
-    programColor: parseOptionalString(record.programColor),
-    programIcon: parseOptionalString(record.programIcon),
-    dayId: parseOptionalString(record.dayId),
+    runtimeType: parseString(record.runtimeType),
+    programId: parseString(record.programId),
+    programName: parseString(record.programName),
+    programColor: parseString(record.programColor),
+    programIcon: parseString(record.programIcon),
+    dayId: parseString(record.dayId),
     cycleIndex: parseNumberLike(record.cycleIndex),
   };
 }
@@ -1196,9 +1187,9 @@ function parseWorkoutExercise(value: unknown): WorkoutExercise {
   const record = asRecord(value) ?? {};
   const baseWeightKg = parseNumberLike(record.baseWeight);
   return {
-    id: parseOptionalString(record.id),
-    exerciseId: parseOptionalString(record.exerciseId),
-    note: parseOptionalString(record.note),
+    id: parseString(record.id),
+    exerciseId: parseString(record.exerciseId),
+    note: parseString(record.note),
     baseWeightKg,
     baseWeightLb: baseWeightKg == null ? null : baseWeightKg * KG_TO_LB,
     sets: Array.isArray(record.sets) ? record.sets.map(parseWorkoutSet) : [],
@@ -1213,13 +1204,13 @@ function parseWorkoutSet(value: unknown): WorkoutSet {
   const weightKg = parseNumberLike(loggedValue?.weight);
 
   return {
-    id: parseOptionalString(log?.id) ?? parseOptionalString(record.id),
-    runtimeType: parseOptionalString(log?.runtimeType),
-    setType: parseOptionalString(record.setType),
+    id: parseString(log?.id) ?? parseString(record.id),
+    runtimeType: parseString(log?.runtimeType),
+    setType: parseString(record.setType),
     segments: Array.isArray(record.segments) ? record.segments : [],
     target: target
       ? {
-          id: parseOptionalString(target.id),
+          id: parseString(target.id),
           minFullReps: parseNumberLike(target.minFullReps),
           maxFullReps: parseNumberLike(target.maxFullReps),
           rir: parseNumberLike(target.rir),
@@ -1283,7 +1274,6 @@ function summarizeWorkoutExercises(workout: WorkoutSession): string {
       distanceCount: number;
     }
   >();
-  const orderedKeys: string[] = [];
 
   for (const block of workout.blocks) {
     for (const exercise of block.exercises) {
@@ -1293,8 +1283,9 @@ function summarizeWorkoutExercises(workout: WorkoutSession): string {
         continue;
       }
 
-      if (!aggregates.has(exerciseId)) {
-        aggregates.set(exerciseId, {
+      let aggregate = aggregates.get(exerciseId);
+      if (!aggregate) {
+        aggregate = {
           name,
           completedSets: 0,
           repTotal: 0,
@@ -1303,13 +1294,8 @@ function summarizeWorkoutExercises(workout: WorkoutSession): string {
           durationCount: 0,
           distanceTotal: 0,
           distanceCount: 0,
-        });
-        orderedKeys.push(exerciseId);
-      }
-
-      const aggregate = aggregates.get(exerciseId);
-      if (!aggregate) {
-        continue;
+        };
+        aggregates.set(exerciseId, aggregate);
       }
 
       for (const set of exercise.sets) {
@@ -1338,12 +1324,8 @@ function summarizeWorkoutExercises(workout: WorkoutSession): string {
     }
   }
 
-  return orderedKeys
-    .map((key) => aggregates.get(key))
-    .filter(
-      (aggregate): aggregate is NonNullable<typeof aggregate> =>
-        aggregate != null && aggregate.completedSets > 0,
-    )
+  return [...aggregates.values()]
+    .filter((aggregate) => aggregate.completedSets > 0)
     .map(formatExerciseSummary)
     .join("; ");
 }
@@ -1594,42 +1576,9 @@ function getDateTimeParts(
     return { date: "", time: "" };
   }
   return {
-    date: formatDate(timestamp, dateFormat),
+    date: formatConciseDate(timestamp, dateFormat),
     time: formatTime(timestamp),
   };
-}
-
-const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
-const MONTHS_LONG = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December",
-] as const;
-
-function formatDate(timestamp: number, format: ConciseDateFormat): string {
-  const d = new Date(timestamp);
-  if (format === "iso") {
-    return formatLocalDateKey(d);
-  }
-  if (format === "csv") {
-    const dd = String(d.getDate()).padStart(2, "0");
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    const yyyy = String(d.getFullYear());
-    return `${dd}.${mm}.${yyyy}`;
-  }
-  const weekday = WEEKDAYS_SHORT[d.getDay()] ?? "";
-  const month = MONTHS_LONG[d.getMonth()] ?? "";
-  const day = formatOrdinal(d.getDate());
-  return `${weekday} ${month} ${day}`.trim();
 }
 
 function formatTime(timestamp: number): string {
@@ -1638,43 +1587,6 @@ function formatTime(timestamp: number): string {
     minute: "2-digit",
     hour12: true,
   }).format(new Date(timestamp));
-}
-
-function formatOrdinal(value: number): string {
-  if (!Number.isFinite(value)) {
-    return "";
-  }
-  const abs = Math.abs(Math.trunc(value));
-  const mod100 = abs % 100;
-  if (mod100 >= 11 && mod100 <= 13) {
-    return `${abs}th`;
-  }
-  const mod10 = abs % 10;
-  const suffix = mod10 === 1 ? "st" : mod10 === 2 ? "nd" : mod10 === 3 ? "rd" : "th";
-  return `${abs}${suffix}`;
-}
-
-function formatLocalIso(timestamp: number): string {
-  const d = new Date(timestamp);
-  const year = String(d.getFullYear());
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  const hours = String(d.getHours()).padStart(2, "0");
-  const minutes = String(d.getMinutes()).padStart(2, "0");
-  const seconds = String(d.getSeconds()).padStart(2, "0");
-  const offsetMinutes = -d.getTimezoneOffset();
-  const sign = offsetMinutes >= 0 ? "+" : "-";
-  const absoluteOffsetMinutes = Math.abs(offsetMinutes);
-  const offsetHours = String(Math.floor(absoluteOffsetMinutes / 60)).padStart(2, "0");
-  const offsetRemainderMinutes = String(absoluteOffsetMinutes % 60).padStart(2, "0");
-  return `${year}-${month}-${day}T${hours}:${minutes}:${seconds}${sign}${offsetHours}:${offsetRemainderMinutes}`;
-}
-
-function formatLocalDateKey(date: Date): string {
-  const year = String(date.getFullYear());
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
 }
 
 function parseTimestamp(value: string): number {
@@ -1761,30 +1673,8 @@ function extractDocumentId(name: string | undefined): string | null {
   return id || null;
 }
 
-function parseNumberLike(value: unknown): number | null {
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? value : null;
-  }
-  if (typeof value === "string" && value.trim()) {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-function parseOptionalString(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value : null;
-}
-
 function parseBooleanLike(value: unknown): boolean | null {
   return typeof value === "boolean" ? value : null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return null;
-  }
-  return value as Record<string, unknown>;
 }
 
 class WorkoutsApiClient {

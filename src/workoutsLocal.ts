@@ -17,7 +17,9 @@ import { Database } from "bun:sqlite";
 import { ClassicLevel } from "classic-level";
 import { parse } from "protobufjs";
 
-const KG_TO_LB = 2.2046226218;
+import { asRecord } from "./utils/parse";
+
+export const KG_TO_LB = 2.2046226218;
 const FIRESTORE_PROJECT_ID = "sbs-diet-app";
 const HELPER_PACKAGE_PATH = path.join(import.meta.dir, "workoutsQueueHelper");
 const HELPER_BUILD_PATH = path.resolve(import.meta.dir, "..", "out", "workouts-queue-build");
@@ -175,14 +177,7 @@ export async function createLocalProgram(
       ...(activate ? { activeProgramId: programId } : {}),
     },
   });
-  const temporaryRoot = mkdtempSync(path.join(tmpdir(), "workouts-program-"));
-  try {
-    const operationsPath = path.join(temporaryRoot, "operations.json");
-    writeFileSync(operationsPath, JSON.stringify({ writes }));
-    queueFirestoreWrites(stores.firestorePath, snapshot.userId, operationsPath);
-  } finally {
-    rmSync(temporaryRoot, { recursive: true, force: true });
-  }
+  queueFirestoreWrites(stores.firestorePath, snapshot.userId, writes);
   Bun.spawnSync({ cmd: ["open", "-a", "Workouts"], stdout: "ignore", stderr: "ignore" });
   return backupPath;
 }
@@ -232,7 +227,7 @@ export async function logWorkouts(
   const priorHistoryIds = Array.isArray(program.data.workoutHistoryIds)
     ? program.data.workoutHistoryIds.filter((value): value is string => typeof value === "string")
     : [];
-  const writes: Array<{ path: string; merge: boolean; data: Record<string, unknown> }> = [];
+  const writes: FirestoreWrite[] = [];
   if (options.activate) {
     writes.push({
       path: `users/${snapshot.userId}/profiles/workout`,
@@ -257,15 +252,7 @@ export async function logWorkouts(
     });
   }
 
-  const temporaryRoot = mkdtempSync(path.join(tmpdir(), "workouts-writes-"));
-  const operationsPath = path.join(temporaryRoot, "operations.json");
-  try {
-    writeFileSync(operationsPath, JSON.stringify({ writes }));
-    queueFirestoreWrites(stores.firestorePath, snapshot.userId, operationsPath);
-  } finally {
-    rmSync(temporaryRoot, { recursive: true, force: true });
-  }
-
+  queueFirestoreWrites(stores.firestorePath, snapshot.userId, writes);
   updateSiriWorkoutStore(stores.sqlitePath, program.id, workouts, options.activate);
   Bun.spawnSync({ cmd: ["open", "-a", "Workouts"], stdout: "ignore", stderr: "ignore" });
   return { programId: program.id, workoutIds: workouts.map((workout) => workout.id), backupPath };
@@ -509,7 +496,24 @@ function decodeFirestoreValue(value: unknown): unknown {
   return undefined;
 }
 
-function queueFirestoreWrites(firestorePath: string, userId: string, operationsPath: string): void {
+type FirestoreWrite = { path: string; merge: boolean; data: Record<string, unknown> };
+
+function queueFirestoreWrites(
+  firestorePath: string,
+  userId: string,
+  writes: FirestoreWrite[],
+): void {
+  const temporaryRoot = mkdtempSync(path.join(tmpdir(), "workouts-writes-"));
+  try {
+    const operationsPath = path.join(temporaryRoot, "operations.json");
+    writeFileSync(operationsPath, JSON.stringify({ writes }));
+    runQueueHelper(firestorePath, userId, operationsPath);
+  } finally {
+    rmSync(temporaryRoot, { recursive: true, force: true });
+  }
+}
+
+function runQueueHelper(firestorePath: string, userId: string, operationsPath: string): void {
   const build = Bun.spawnSync({
     cmd: [
       "swift",
@@ -636,10 +640,4 @@ function updateSiriWorkoutStore(
 
 function formatSqliteDate(value: Date): string {
   return value.toISOString().replace("T", " ").replace("Z", "").slice(0, 23);
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value != null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
 }
