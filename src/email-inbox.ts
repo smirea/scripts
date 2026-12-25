@@ -5,6 +5,7 @@ import path from "node:path";
 import { convert } from "html-to-text";
 
 import env from "./env";
+import { formatDate, printJson } from "./utils/output";
 
 import { inboxes, type Inbox } from "../cloudflare-workers/email-save/src/inboxes";
 
@@ -259,13 +260,4 @@ function printEmail(result: EmailResponse, format: "text" | "html", fallback: bo
   }
   lines.push("", body);
   process.stdout.write(`${lines.join("\n")}\n`);
-}
-
-function formatDate(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
-}
-
-function printJson(value: unknown): void {
-  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }

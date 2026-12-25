@@ -2,6 +2,7 @@
 import { createScript } from "./utils/createScript";
 
 import env from "./env";
+import { formatDate, printJson } from "./utils/output";
 
 interface MessageRow {
   id: string;
@@ -127,13 +128,4 @@ async function apiRequest(pathname: string): Promise<Response> {
   }
 
   return response;
-}
-
-function formatDate(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
-}
-
-function printJson(value: unknown): void {
-  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
 }

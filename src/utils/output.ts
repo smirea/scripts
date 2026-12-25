@@ -77,6 +77,16 @@ export function formatDisplayNumber(value: number | null | undefined): number | 
   return Math.round(numeric * 100) / 100;
 }
 
+/** A timestamp in local time, or the value itself when it is not a date. */
+export function formatDate(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
+export function printJson(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
 function normalizeTableRow(
   row: Record<string, unknown>,
   valueFormatters?: Record<string, ValueFormatter>,
