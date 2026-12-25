@@ -138,13 +138,6 @@ for obs in request.results ?? [] {
   ])
 }
 
-items.sort {
-  let a = ($0["bounds"] as! [Int])
-  let b = ($1["bounds"] as! [Int])
-  if abs(a[1] - b[1]) > 18 { return a[1] < b[1] }
-  return a[0] < b[0]
-}
-
 let payload: [String: Any] = [
   "width": width,
   "height": height,

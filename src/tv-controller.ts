@@ -4,8 +4,11 @@ import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 
+import type { Argv } from "yargs";
+
 import env from "./env";
 import { createScript } from "./utils/createScript";
+import { shellQuote } from "./utils/shell";
 import {
   buildFingerprint,
   formatScreenText,
@@ -169,14 +172,6 @@ const SAMSUNG_VETRO_ROUTED_KEYS = new Set([
   "XF86DiscretSourceTV",
 ]);
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
 function makeTempPngPath(prefix: string): string {
   return path.join(os.tmpdir(), `${prefix}-${process.pid}-${Date.now()}.png`);
 }
@@ -298,9 +293,7 @@ async function runGeminiScreenParser(
   const focusedItem =
     items.find((i) => i.focused) ??
     (parsed.focused ? matchScreenItem(items, parsed.focused) : undefined);
-  if (focusedItem && !focusedItem.focused) {
-    focusedItem.focused = true;
-  }
+  if (focusedItem) focusedItem.focused = true;
 
   return {
     target: meta.target,
@@ -420,10 +413,6 @@ class GtvClient {
 
   sendKeyBurst(raw: string, count: number): void {
     const keycode = this.resolveKey(raw);
-    if (count <= 1) {
-      this.shell(`input keyevent ${keycode}`);
-      return;
-    }
     // Android `input keyevent` accepts multiple keycodes in one invocation, avoiding per-key ADB overhead.
     const args = Array.from({ length: count }, () => keycode).join(" ");
     this.shell(`input keyevent ${args}`, Math.max(10_000, count * 600));
@@ -633,7 +622,7 @@ class SamsungTvClient {
         if (!res.ok) {
           throw new Error(`Samsung key ${key} failed: ${res.error ?? "unknown error"}`);
         }
-        if (i + 1 < count) await sleep(Math.round(gapSec * 1000));
+        if (i + 1 < count) await Bun.sleep(Math.round(gapSec * 1000));
       }
       return;
     }
@@ -748,14 +737,14 @@ class SamsungTvClient {
         focused.title !== "Launchscreen Winsys" &&
         !focused.title.startsWith("tv-viewer")
       ) {
-        await sleep(400);
+        await Bun.sleep(400);
         break;
       }
       if (appId === "org.tizen.menu" && !retried && deadline - Date.now() < 3200) {
         retried = true;
         await this.exec(`app_launcher -s ${shellQuote(appId)}`);
       }
-      await sleep(250);
+      await Bun.sleep(250);
     }
     return { launched: appId };
   }
@@ -965,7 +954,7 @@ async function runKeySequence(
   for (const token of tokens) {
     const waitMatch = /^wait:(\d+)$/i.exec(token);
     if (waitMatch) {
-      await sleep(Number(waitMatch[1]));
+      await Bun.sleep(Number(waitMatch[1]));
       sent.push(token);
       continue;
     }
@@ -977,7 +966,7 @@ async function runKeySequence(
       if (gtv) gtv.holdKey(keyName);
       else if (samsung) await samsung.holdKey(keyName, holdMs);
       sent.push(token);
-      await sleep(Math.max(defaultDelayMs, 400));
+      await Bun.sleep(Math.max(defaultDelayMs, 400));
       continue;
     }
 
@@ -997,7 +986,7 @@ async function runKeySequence(
       keyName === "ok" || keyName === "enter" || keyName === "back" || keyName === "home"
         ? Math.max(defaultDelayMs, 500)
         : defaultDelayMs;
-    await sleep(pause);
+    await Bun.sleep(pause);
   }
   return sent;
 }
@@ -1026,11 +1015,11 @@ async function navigateToTargets(opts: {
 
   if (opts.from === "home") {
     await sendKeyBurst("home", 1);
-    await sleep(opts.settleMs);
+    await Bun.sleep(opts.settleMs);
   } else if (opts.from === "settings") {
     if (gtv) gtv.openApp("settings", { fresh: true });
     else await samsung!.openApp("settings");
-    await sleep(opts.settleMs);
+    await Bun.sleep(opts.settleMs);
   }
 
   const trace: NavStepTrace[] = [];
@@ -1055,7 +1044,7 @@ async function navigateToTargets(opts: {
           if (shouldSelect) {
             await sendKeyBurst("ok", 1);
             keysSent.push("ok");
-            await sleep(opts.settleMs);
+            await Bun.sleep(opts.settleMs);
             screen = await inspectScreen();
           }
           trace.push({
@@ -1077,7 +1066,7 @@ async function navigateToTargets(opts: {
         keysSent.push(count > 1 ? `${dirKey}:${count}` : dirKey);
         const moveDelayMs =
           opts.target === "samsung" ? Math.min(opts.settleMs, 600) : Math.min(opts.settleMs, 280);
-        await sleep(moveDelayMs);
+        await Bun.sleep(moveDelayMs);
         screen = await inspectScreen();
 
         if (screen.fingerprint === prevFp) {
@@ -1094,7 +1083,7 @@ async function navigateToTargets(opts: {
                   : "up";
             await sendKeyBurst(fallbackDir, 1);
             keysSent.push(fallbackDir);
-            await sleep(moveDelayMs);
+            await Bun.sleep(moveDelayMs);
             screen = await inspectScreen();
           } else if (stuckCount >= 3) {
             throw new Error(
@@ -1110,7 +1099,7 @@ async function navigateToTargets(opts: {
         const scrollBurst = screen.items.length >= 6 ? 3 : 1;
         await sendKeyBurst(scrollDir, scrollBurst);
         keysSent.push(scrollBurst > 1 ? `${scrollDir}:${scrollBurst}` : scrollDir);
-        await sleep(
+        await Bun.sleep(
           opts.target === "samsung" ? Math.min(opts.settleMs, 550) : Math.min(opts.settleMs, 280),
         );
         screen = await inspectScreen();
@@ -1147,14 +1136,22 @@ async function navigateToTargets(opts: {
 }
 
 function outputResult(data: unknown, asJson: boolean, humanText?: string): void {
-  if (asJson) {
-    console.log(JSON.stringify(data, null, 2));
-  } else if (humanText !== undefined) {
-    console.log(humanText);
-  } else {
-    console.log(JSON.stringify(data, null, 2));
-  }
+  console.log(asJson || humanText === undefined ? JSON.stringify(data, null, 2) : humanText);
 }
+
+const PARSER_OPTION = {
+  alias: "p",
+  type: "string",
+  choices: ["auto", "a11y", "ocr", "gemini"] as const,
+  default: "auto" as const,
+} as const;
+
+/** Arguments of the commands that act on one menu item. */
+const itemArguments = (y: Argv<{ target: TvTarget; json: boolean }>) =>
+  y
+    .positional("item", { type: "string", demandOption: true, describe: "Label or @eN ref" })
+    .option("parser", PARSER_OPTION)
+    .option("max-steps", { type: "number", default: 30 });
 
 await createScript("tv-controller")
   .usage("Usage: $0 [--target gtv|samsung] [--json] <command> [options]")
@@ -1201,10 +1198,7 @@ await createScript("tv-controller")
     (y) =>
       y
         .option("parser", {
-          alias: "p",
-          type: "string",
-          choices: ["auto", "a11y", "ocr", "gemini"] as const,
-          default: "auto" as const,
+          ...PARSER_OPTION,
           describe:
             "UI extraction strategy (auto prefers a11y on GTV and local Vision OCR on Samsung)",
         })
@@ -1247,13 +1241,7 @@ await createScript("tv-controller")
           default: true,
           describe: "Press OK on the final matched item (--no-select-last stops after focusing it)",
         })
-        .option("parser", {
-          alias: "p",
-          type: "string",
-          choices: ["auto", "a11y", "ocr", "gemini"] as const,
-          default: "auto" as const,
-          describe: "UI extraction strategy",
-        })
+        .option("parser", { ...PARSER_OPTION, describe: "UI extraction strategy" })
         .option("max-steps", {
           type: "number",
           default: 30,
@@ -1289,16 +1277,7 @@ await createScript("tv-controller")
   .command(
     "focus <item>",
     "Move D-pad focus to a visible or scrollable item without pressing OK",
-    (y) =>
-      y
-        .positional("item", { type: "string", demandOption: true, describe: "Label or @eN ref" })
-        .option("parser", {
-          alias: "p",
-          type: "string",
-          choices: ["auto", "a11y", "ocr", "gemini"] as const,
-          default: "auto" as const,
-        })
-        .option("max-steps", { type: "number", default: 30 }),
+    itemArguments,
     async (argv) => {
       const result = await navigateToTargets({
         target: argv.target,
@@ -1315,16 +1294,7 @@ await createScript("tv-controller")
   .command(
     "select <item>",
     "Focus an item on the current screen and press OK",
-    (y) =>
-      y
-        .positional("item", { type: "string", demandOption: true, describe: "Label or @eN ref" })
-        .option("parser", {
-          alias: "p",
-          type: "string",
-          choices: ["auto", "a11y", "ocr", "gemini"] as const,
-          default: "auto" as const,
-        })
-        .option("max-steps", { type: "number", default: 30 }),
+    itemArguments,
     async (argv) => {
       const result = await navigateToTargets({
         target: argv.target,
@@ -1364,16 +1334,11 @@ await createScript("tv-controller")
           default: false,
           describe: "Include pixel bounding boxes when used with --inspect",
         })
-        .option("parser", {
-          alias: "p",
-          type: "string",
-          choices: ["auto", "a11y", "ocr", "gemini"] as const,
-          default: "auto" as const,
-        }),
+        .option("parser", PARSER_OPTION),
     async (argv) => {
       const sent = await runKeySequence(argv.target, argv.sequence, argv.delayMs);
       if (argv.inspect) {
-        await sleep(argv.target === "samsung" ? 700 : 350);
+        await Bun.sleep(argv.target === "samsung" ? 700 : 350);
         const screen =
           argv.target === "gtv"
             ? await new GtvClient().inspect({ parser: argv.parser })
@@ -1434,19 +1399,14 @@ await createScript("tv-controller")
           default: false,
           describe: "Include pixel bounding boxes when used with --inspect",
         })
-        .option("parser", {
-          alias: "p",
-          type: "string",
-          choices: ["auto", "a11y", "ocr", "gemini"] as const,
-          default: "auto" as const,
-        }),
+        .option("parser", PARSER_OPTION),
     async (argv) => {
       const res =
         argv.target === "gtv"
           ? new GtvClient().openApp(argv.app)
           : await new SamsungTvClient().openApp(argv.app);
       if (argv.inspect) {
-        await sleep(argv.target === "samsung" ? 300 : 800);
+        await Bun.sleep(argv.target === "samsung" ? 300 : 800);
         const screen =
           argv.target === "gtv"
             ? await new GtvClient().inspect({ parser: argv.parser })
