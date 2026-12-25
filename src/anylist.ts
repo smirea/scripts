@@ -73,6 +73,7 @@ interface AnyListCategory {
 }
 
 interface AnyListUserData {
+  listFoldersResponse?: { listDataId?: string };
   shoppingListsResponse?: {
     listResponses?: Array<{
       listId?: string;
@@ -293,8 +294,7 @@ async function runCli(): Promise<void> {
           .demandCommand(1),
       async () => undefined,
     )
-    .demandCommand(1)
-    .help();
+    .demandCommand(1);
 
   await cli.parseAsync();
 }
@@ -559,9 +559,7 @@ async function createList(any: AnyList, name: string): Promise<AnyListShoppingLi
 
   const ops = new any.protobuf.PBListOperationList();
   ops.setOperations([op]);
-  const form = new FormData();
-  form.append("operations", ops.toBuffer());
-  await any.client.post("data/shopping-lists/update", { body: form });
+  await postOperations(any, "data/shopping-lists/update", ops);
 
   const orderOp = new any.protobuf.PBOrderedShoppingListIDsOperation();
   orderOp.setMetadata({
@@ -572,12 +570,28 @@ async function createList(any: AnyList, name: string): Promise<AnyListShoppingLi
 
   const orderOps = new any.protobuf.PBOrderedShoppingListIDsOperationList();
   orderOps.setOperations([orderOp]);
-  const orderForm = new FormData();
-  orderForm.append("operations", orderOps.toBuffer());
-  await any.client.post("data/shopping-lists/update-ordered-ids", { body: orderForm });
+  await postOperations(any, "data/shopping-lists/update-ordered-ids", orderOps);
 
   await any.getLists(true);
   return getListFromCache(any, id);
+}
+
+function getUserData(any: AnyList): Promise<AnyListUserData> {
+  return (
+    any as AnyList & {
+      _getUserData: (refresh?: boolean) => Promise<AnyListUserData>;
+    }
+  )._getUserData(true);
+}
+
+async function postOperations(
+  any: AnyList,
+  endpoint: string,
+  operations: { toBuffer: () => unknown },
+): Promise<void> {
+  const form = new FormData();
+  form.append("operations", operations.toBuffer());
+  await any.client.post(endpoint, { body: form });
 }
 
 function getAnyListUserId(any: AnyList): string {
@@ -632,11 +646,7 @@ async function getCategoryContext(
   categories: Map<string, AnyListCategory>;
 }> {
   await ensureGroceryCategorySettings(any, listId);
-  const userData = await (
-    any as AnyList & {
-      _getUserData: (refresh?: boolean) => Promise<AnyListUserData>;
-    }
-  )._getUserData(true);
+  const userData = await getUserData(any);
   const listCategoryGroupId = userData.listSettingsResponse?.settings?.find(
     (setting) => setting.listId === listId,
   )?.listCategoryGroupId;
@@ -687,11 +697,7 @@ async function setListSetting(
   handlerId: string,
   patch: Record<string, unknown>,
 ): Promise<void> {
-  const userData = await (
-    any as AnyList & {
-      _getUserData: (refresh?: boolean) => Promise<AnyListUserData>;
-    }
-  )._getUserData(true);
+  const userData = await getUserData(any);
   const settings = userData.listSettingsResponse?.settings?.find(
     (setting) => setting.listId === listId,
   );
@@ -714,9 +720,7 @@ async function setListSetting(
   );
   const ops = new any.protobuf.PBListSettingsOperationList();
   ops.setOperations([op]);
-  const form = new FormData();
-  form.append("operations", ops.toBuffer());
-  await any.client.post("data/list-settings/update", { body: form });
+  await postOperations(any, "data/list-settings/update", ops);
 }
 
 async function addCategorizedItem(
@@ -775,9 +779,7 @@ async function addCategorizedItem(
 
   const ops = new any.protobuf.PBListOperationList();
   ops.setOperations([op]);
-  const form = new FormData();
-  form.append("operations", ops.toBuffer());
-  await any.client.post("data/shopping-lists/update", { body: form });
+  await postOperations(any, "data/shopping-lists/update", ops);
 
   return {
     listId: list.identifier,
@@ -791,16 +793,7 @@ async function addCategorizedItem(
 }
 
 async function deleteList(any: AnyList, list: AnyListShoppingList): Promise<object> {
-  const userData = await (
-    any as AnyList & {
-      _getUserData: (refresh?: boolean) => Promise<{
-        listFoldersResponse?: { listDataId?: string };
-        listSettingsResponse?: {
-          settings?: Array<{ identifier?: string; listId?: string | null }>;
-        };
-      }>;
-    }
-  )._getUserData(true);
+  const userData = await getUserData(any);
   const userId = getAnyListUserId(any);
   const listDataId = userData.listFoldersResponse?.listDataId;
   const settingsId = userData.listSettingsResponse?.settings?.find(
@@ -825,9 +818,7 @@ async function deleteList(any: AnyList, list: AnyListShoppingList): Promise<obje
   folderOp.setFolderItems([folderItem]);
   const folderOps = new any.protobuf.PBListFolderOperationList();
   folderOps.setOperations([folderOp]);
-  const folderForm = new FormData();
-  folderForm.append("operations", folderOps.toBuffer());
-  await any.client.post("data/list-folders/update", { body: folderForm });
+  await postOperations(any, "data/list-folders/update", folderOps);
 
   const settings = new any.protobuf.PBListSettings({
     identifier: settingsId,
@@ -844,9 +835,7 @@ async function deleteList(any: AnyList, list: AnyListShoppingList): Promise<obje
   settingsOp.setUpdatedSettings(settings);
   const settingsOps = new any.protobuf.PBListSettingsOperationList();
   settingsOps.setOperations([settingsOp]);
-  const settingsForm = new FormData();
-  settingsForm.append("operations", settingsOps.toBuffer());
-  await any.client.post("data/list-settings/update", { body: settingsForm });
+  await postOperations(any, "data/list-settings/update", settingsOps);
 
   await any.getLists(true);
   if (any.getListByName(list.name)) {

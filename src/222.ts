@@ -154,7 +154,12 @@ void createScript("222")
             (event) =>
               `## ${escapeMarkdown(event.title)}\n\n${Object.entries(event)
                 .filter(([key]) => key !== "title")
-                .map(([key, value]) => markdownField(key, displayValue(event, key, value)))
+                .map(([key, value]) =>
+                  markdownField(
+                    key,
+                    (key.endsWith("_date_time") && dateValue(value, event)) || value,
+                  ),
+                )
                 .filter(Boolean)
                 .join("\n")}`,
           ),
@@ -495,12 +500,7 @@ function personMarkdown(person: Record<string, unknown>): string {
   const outcome = record(member.outcome);
   return [
     `- **${escapeMarkdown(String(member.simplified_name ?? member.name ?? "Unnamed attendee"))}**`,
-    fieldsMarkdown(
-      {
-        personality: outcome.personality_type,
-      },
-      "  ",
-    ),
+    markdownField("personality", outcome.personality_type, "  "),
     typeof member.profile_photo_url === "string" && /^https?:\/\//.test(member.profile_photo_url)
       ? `  - [Profile photo](<${member.profile_photo_url.replaceAll(">", "%3E")}>)`
       : "",
@@ -515,12 +515,6 @@ function localDate(value: string, timeZone: string): string {
     timeStyle: "short",
     timeZone,
   }).format(new Date(value))} (${timeZone})`;
-}
-
-function displayValue(event: Event, key: string, value: unknown): unknown {
-  return key.endsWith("_date_time") && typeof value === "string"
-    ? localDate(value, event.time_zone)
-    : value;
 }
 
 function escapeMarkdown(value: string): string {

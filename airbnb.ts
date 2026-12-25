@@ -1187,29 +1187,21 @@ async function wishlists(client: AirbnbClient, id?: string): Promise<string> {
     if (!data.node) throw new Error("Wishlist not found or unavailable to this account.");
     return wishlistDetails(data.node, id);
   }
-  let lists = (
-    await client.query("WishlistIndexPageQuery", {
-      limit: 12,
-      offset: 0,
-      treatmentFlags: ["wishlist_should_load_service"],
-    })
-  ).presentation?.wishlistIndexPage?.wishlists;
-  if (!Array.isArray(lists)) throw new Error("Airbnb wishlist response changed.");
   const all = new Map<string, RecordValue>();
   let offset = 0;
   while (true) {
-    const previousSize = all.size;
-    for (const list of lists) all.set(list.id, list);
-    if (lists.length < 12) break;
-    if (all.size === previousSize) throw new Error("Airbnb wishlist pagination stopped advancing.");
-    offset += lists.length;
     const data = await client.query("WishlistIndexPageQuery", {
       limit: 12,
       offset,
       treatmentFlags: ["wishlist_should_load_service"],
     });
-    lists = data.presentation?.wishlistIndexPage?.wishlists;
+    const lists = data.presentation?.wishlistIndexPage?.wishlists;
     if (!Array.isArray(lists)) throw new Error("Airbnb wishlist response changed.");
+    const previousSize = all.size;
+    for (const list of lists) all.set(list.id, list);
+    if (lists.length < 12) break;
+    if (all.size === previousSize) throw new Error("Airbnb wishlist pagination stopped advancing.");
+    offset += lists.length;
   }
   return [
     "# Airbnb wishlists",
@@ -1405,23 +1397,13 @@ function dateRange(value?: RecordValue): string | undefined {
 function guests(value?: RecordValue): string | undefined {
   if (!value) return undefined;
   return Object.entries({
-    adults: value.numberOfAdults,
-    children: value.numberOfChildren,
-    infants: value.numberOfInfants,
-    pets: value.numberOfPets,
+    adult: value.numberOfAdults,
+    child: value.numberOfChildren,
+    infant: value.numberOfInfants,
+    pet: value.numberOfPets,
   })
     .filter(([, count]) => typeof count === "number" && count > 0)
-    .map(([label, count]) =>
-      countLabel(
-        count,
-        (
-          { adults: "adult", children: "child", infants: "infant", pets: "pet" } as Record<
-            string,
-            string
-          >
-        )[label],
-      ),
-    )
+    .map(([label, count]) => countLabel(count, label))
     .join(", ");
 }
 
