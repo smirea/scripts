@@ -515,8 +515,9 @@ function scaffoldApp(args: ScaffoldArgs) {
   ) {
     throw new Error("--name must be a folder name when using --overwrite-existing-repo");
   }
-  if (fs.existsSync(root) && !overwriteExistingRepo)
-    throw new Error(`root "${root}" already exists`);
+  // T3 Code creates the project folder before the scaffold runs, so an empty one is fine.
+  if (fs.existsSync(root) && fs.readdirSync(root).length > 0 && !overwriteExistingRepo)
+    throw new Error(`root "${root}" already exists and is not empty`);
   const existingRepo: { sshUrl: string; defaultBranchRef: { name: string } | null } | undefined =
     overwriteExistingRepo
       ? JSON.parse(
