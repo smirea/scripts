@@ -33,16 +33,9 @@ const TMP = "/private/tmp";
 const DERIVED_DATA = path.join(home, "Library/Developer/Xcode/DerivedData");
 const PLAYWRIGHT_CACHE = path.join(home, "Library/Caches/ms-playwright");
 const TCC_DATABASE = path.join(home, "Library/Application Support/com.apple.TCC/TCC.db");
-const CONTAINER_ROOT = path.join(
-  home,
-  "Library/Application Support/com.apple.container/containers",
-);
-const CONTAINER_LOGS = path.join(home, "Library/Logs/repo-containers");
 const SIMULATOR_GC_LOG = path.join(home, "Library/Logs/agent-simulator-gc.log");
-const REPO_CONTAINERS_STATE = path.join(home, "code/.repo-containers");
 const PACKAGE_STAMP = path.join(STATE_DIR, "last-package-prune");
 const WEEK_MS = 7 * 24 * 60 * 60_000;
-const BLOATED_CONTAINER = 4 * 1024 * 1024 * 1024;
 
 export const CLEANUP_STEPS: Step[] = [
   {
@@ -51,11 +44,10 @@ export const CLEANUP_STEPS: Step[] = [
   },
   { name: "unused simulators", action: (dryRun) => simulatorGc({ dryRun }) },
   { name: "repo build caches", action: (dryRun) => cleanRepoBuildCaches({ dryRun }) },
-  { name: "repo containers", action: containers },
   {
     name: "logs",
     action: (dryRun) =>
-      [...logFiles(CONTAINER_LOGS), LOG_FILE, SIMULATOR_GC_LOG].flatMap(
+      [LOG_FILE, SIMULATOR_GC_LOG].flatMap(
         // launchd opens StandardOutPath for appending, so a log it is writing can be cut in place.
         (file) => trimOversizedFile(file, dryRun) ?? [],
       ),
@@ -78,7 +70,6 @@ export const CLEANUP_STEPS: Step[] = [
       "t3 branches",
       "unused simulators",
       "repo build caches",
-      "repo containers",
       "logs",
       "/tmp",
       "xcode derived data",
@@ -90,41 +81,6 @@ export const CLEANUP_STEPS: Step[] = [
     action: (dryRun) => reclaimDisk({ minFreeGb: DEFAULT_RECLAIM_WATERMARK_GB, dryRun }),
   },
 ];
-
-function containers(dryRun: boolean): string[] {
-  if (!existsSync(REPO_CONTAINERS_STATE))
-    return [`this Mac hosts no repo containers (${REPO_CONTAINERS_STATE} is missing)`];
-  if (!Bun.which("setup-repo-container"))
-    throw new Error(
-      "`setup-repo-container` is not on PATH; it is ~/bin/setup-repo-container from ~/code/home-mac.",
-    );
-  const report: string[] = [];
-  const running = run(["container", "list", "--quiet"]).split("\n").filter(Boolean);
-  for (const app of running.filter((id) => id.startsWith("paas-"))) {
-    // Blocks the app freed inside its VM stay allocated on the Mac until they are trimmed.
-    if (dryRun) report.push(`would trim ${app}`);
-    else run(["container", "exec", app, "fstrim", "/"], { allowFail: true });
-  }
-  if (dryRun)
-    report.push(
-      "would run `setup-repo-container cleanup` (unused images, BuildKit cache over 2 GB)",
-    );
-  else report.push(run(["setup-repo-container", "cleanup"]).split("\n").at(-1)!);
-  for (const id of readdirSync(CONTAINER_ROOT)) {
-    const bytes = allocated(path.join(CONTAINER_ROOT, id));
-    const state = running.includes(id) ? "running" : "stopped";
-    const flag = bytes > BLOATED_CONTAINER ? "  BLOATED: check what it writes to its disk" : "";
-    report.push(`${id} (${state}): ${human(bytes)}${flag}`);
-  }
-  return report;
-}
-
-function logFiles(dir: string): string[] {
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((name) => name.endsWith(".log"))
-    .map((name) => path.join(dir, name));
-}
 
 function packageCaches(dryRun: boolean): string[] {
   const last = existsSync(PACKAGE_STAMP) ? statSync(PACKAGE_STAMP).mtimeMs : undefined;

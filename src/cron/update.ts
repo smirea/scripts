@@ -41,8 +41,6 @@ function assertNoGlobalBunPackage() {
 /** Formulae `brew upgrade` must not touch: each needs a restart the bulk upgrade doesn't do. */
 const HELD: Record<string, string> = {
   tailscale: "the tailscale step upgrades it and restarts its daemon",
-  container:
-    "upgrading restarts the home-mac apps; run `brew upgrade container && brew services restart container`, then `setup-repo-container start --name <app>` for each",
 };
 
 export const UPDATE_STEPS: Step[] = [
