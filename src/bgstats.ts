@@ -2,6 +2,7 @@
 import { createScript } from "./utils/createScript";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 
 import { Database } from "bun:sqlite";
@@ -318,12 +319,8 @@ async function runCli(): Promise<void> {
 }
 
 function defaultDatabasePath(): string {
-  const home = process.env.HOME;
-  if (!home) {
-    throw new Error("HOME is not set.");
-  }
   return path.join(
-    home,
+    homedir(),
     "Library",
     "Containers",
     "nl.vissering.BoardGameStats",
@@ -870,12 +867,8 @@ function pendingCloudSync(databasePath: string): string[] {
 }
 
 function backupDatabase(databasePath: string): string {
-  const home = process.env.HOME;
-  if (!home) {
-    throw new Error("HOME is not set.");
-  }
   const backupDirectory = path.join(
-    home,
+    homedir(),
     "Library",
     "Application Support",
     "bgstats-cli",
@@ -1072,12 +1065,8 @@ function defaultStoreHelperPath(): string {
 }
 
 function defaultPreferencesPath(): string {
-  const home = process.env.HOME;
-  if (!home) {
-    throw new Error("HOME is not set.");
-  }
   return path.join(
-    home,
+    homedir(),
     "Library",
     "Containers",
     BG_STATS_BUNDLE_ID,
@@ -1149,7 +1138,7 @@ function normalizeScore(value: string | number | null | undefined): number | und
   return score;
 }
 
-function normalizeSourceId(value: string): string {
+export function normalizeSourceId(value: string): string {
   return value.trim().toLowerCase().replaceAll(/\s+/g, "-");
 }
 

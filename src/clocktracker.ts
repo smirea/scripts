@@ -6,6 +6,8 @@ import path from "node:path";
 
 import { format, isValid, parseISO, subDays } from "date-fns";
 
+import { normalizeSourceId } from "./bgstats";
+
 const API_BASE_URL = "https://clocktracker.app";
 const BROWSER_GATE_HEALTH_URL = "http://127.0.0.1:17373/health";
 const TRACKER_USERNAME = "cygnets";
@@ -579,12 +581,9 @@ function writeBgStatsPlays(plays: BgStatsPlay[], syncTimeout: number, databasePa
   if (databasePath) {
     args.push("--database", databasePath);
   }
-  const orderedPlays = [...plays].sort((left, right) =>
-    left.playDate.localeCompare(right.playDate),
-  );
   const result = spawnSync(process.execPath, args, {
     encoding: "utf8",
-    input: JSON.stringify(orderedPlays),
+    input: JSON.stringify(plays),
     maxBuffer: 10_000_000,
     timeout: syncTimeout * 2_000 + 90_000,
   });
@@ -799,10 +798,6 @@ function austinLocationName(value: string): string {
 function austinPlayerName(value: string): string {
   const name = value.trim();
   return /\(austin,\s*botc\)$/iu.test(name) ? name : `${name} (austin, botc)`;
-}
-
-function normalizeSourceId(value: string): string {
-  return value.trim().toLowerCase().replaceAll(/\s+/g, "-");
 }
 
 function participantMatchesProfile(value: string, profile: ClockTrackerProfile): boolean {
