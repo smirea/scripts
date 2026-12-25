@@ -7,6 +7,7 @@ import { env } from "node:process";
 
 import { hideBin } from "yargs/helpers";
 
+import { shellQuote } from "../utils/shell";
 import { textBlock } from "../utils/textBlock";
 import {
   type ActionPlan,
@@ -231,18 +232,8 @@ function writeReadme(
   }
 }
 
-function shellQuote(value: string) {
-  return "'" + value.replaceAll("'", "'\\''") + "'";
-}
-
-function hasPathCommand(command: string) {
-  return (env.PATH ?? "")
-    .split(path.delimiter)
-    .some((dir) => fs.existsSync(path.join(dir, command)));
-}
-
 function getInviteAiCommand(repo: string) {
-  if (hasPathCommand("git-invite-ai-to-repos")) {
+  if (Bun.which("git-invite-ai-to-repos")) {
     return `git-invite-ai-to-repos --repos ${shellQuote(repo)}`;
   }
 
@@ -762,18 +753,15 @@ function scaffoldApp(args: ScaffoldArgs) {
         type: "module",
         workspaces: ["apps/*", "packages/*"],
         scripts: {
+          ...data.scripts,
           build: "bun --filter @repo/web build && bun --filter @repo/server build",
           dev: 'concurrently --raw -k -s first "bun --filter @repo/server dev" "bun --filter @repo/web dev --host 127.0.0.1"',
           "env:generate": "env-manager gen --local",
-          lint: "oxlint --fix",
-          "lint:ci": "oxlint",
-          postinstall: "[ ! -d .git ] || lefthook install",
           "server:dev": "bun --filter @repo/server dev",
           "server:start": "bun --filter @repo/server start",
           "server:typecheck": "bun --filter @repo/server typecheck",
           start: "bun --filter @repo/server start",
           ...(hasIos ? { "start:ios": "bun apps/ios/scripts/run" } : {}),
-          test: "bun test --pass-with-no-tests",
           typecheck:
             "bun --filter @repo/web check && bun --filter @repo/server typecheck && bun check",
           "web:build": "bun --filter @repo/web build",

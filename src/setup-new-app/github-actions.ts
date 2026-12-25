@@ -3,6 +3,7 @@ import { cmd, disk } from "../utils/createScript";
 import fs from "node:fs";
 import path from "node:path";
 
+import { shellQuote } from "../utils/shell";
 import { textBlock } from "../utils/textBlock";
 
 export const githubActions = ["npm-publish", "testflight", "cloudflare-deploy"] as const;
@@ -50,8 +51,6 @@ function probe(args: string[], cwd?: string) {
   const result = Bun.spawnSync(args, { cwd, stdout: "pipe", stderr: "pipe" });
   return { ok: result.exitCode === 0, stdout: result.stdout.toString().trim() };
 }
-
-const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 export interface ActionPlan {
   actions: GithubAction[];

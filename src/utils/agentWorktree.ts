@@ -18,6 +18,7 @@ import { freeBytes, human } from "./disk";
 import { checkout, git, run, type Checkout } from "./shell";
 import {
   gc as simulatorGc,
+  isPidAlive,
   ownedBy,
   remove as removeSimulator,
   shutdown,
@@ -128,15 +129,6 @@ const portFree = (port: number) =>
       .listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
   });
 
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 async function withLock<T>(main: string, action: () => Promise<T>): Promise<T> {
   // Parallel setups would otherwise pick the same port block; mkdir is atomic, so it serves as the lock. Only a lock whose
   // holder is dead is broken, so a waiter never removes a live holder's lock.
@@ -150,7 +142,8 @@ async function withLock<T>(main: string, action: () => Promise<T>): Promise<T> {
       const pidFile = join(lock, "pid");
       const holder = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8") || 0) : 0;
       const age = Date.now() - (statSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? Date.now());
-      if (holder ? !alive(holder) : age > 60_000) rmSync(lock, { recursive: true, force: true });
+      if (holder ? !isPidAlive(holder) : age > 60_000)
+        rmSync(lock, { recursive: true, force: true });
       if (Date.now() - started > 120_000) throw new Error(`Timed out waiting for ${lock}.`);
     }
   }

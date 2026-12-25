@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
 import { createScript } from "./utils/createScript";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync } from "node:fs";
 import path from "node:path";
 
 import { format, isValid, parseISO, subDays } from "date-fns";
+
+import { shellQuote } from "./utils/shell";
 
 const SOURCE_NAME = "clocktracker.app";
 const DEFAULT_LOOKBACK_DAYS = 30;
@@ -243,16 +244,12 @@ function installCrontab(): void {
   }
   const retained = retainedLines.join("\n").trimEnd();
   const updated = `${retained}${retained ? "\n\n" : ""}${CRONTAB_START}\n0 3 * * * ${command}\n${CRONTAB_END}\n`;
-  const temporaryDirectory = mkdtempSync(path.join(tmpdir(), "cron-bgstats-sync-"));
-  const temporaryCrontab = path.join(temporaryDirectory, "crontab");
-  try {
-    writeFileSync(temporaryCrontab, updated, { mode: 0o600 });
-    const result = spawnSync("crontab", [temporaryCrontab], { encoding: "utf8", timeout: 120_000 });
-    assertCommandSucceeded(result, "crontab install");
-  } finally {
-    unlinkSync(temporaryCrontab);
-    rmdirSync(temporaryDirectory);
-  }
+  const result = spawnSync("crontab", ["-"], {
+    input: updated,
+    encoding: "utf8",
+    timeout: 120_000,
+  });
+  assertCommandSucceeded(result, "crontab install");
   process.stdout.write(`Installed daily 3:00 AM sync in crontab. Logs: ${logPath}\n`);
 }
 
@@ -287,8 +284,4 @@ function assertPositiveInteger(value: number, name: string): void {
   if (!Number.isInteger(value) || value < 1) {
     throw new Error(`${name} must be a positive integer.`);
   }
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`;
 }

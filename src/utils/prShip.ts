@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 
-import { gitEnvironment } from "./worktreeCache";
+import { nonInteractiveEnv } from "./shell";
 
 const POLL_MS = 20_000;
 const EXIT_RESERVE_MS = 2_000;
@@ -38,24 +38,6 @@ export type Io = {
 export type Verdict = { code: 0 | 1 | 2 | 3; message: string };
 
 export class TimeoutError extends Error {}
-
-/**
- * Strips forced-color and TTY env vars so `gh --json` and `gh api` never emit ANSI escape sequences into captured
- * stdout (which happens in harnesses that export `CLICOLOR_FORCE=1` or `GH_FORCE_TTY`).
- */
-export function nonInteractiveEnv(base: NodeJS.ProcessEnv = gitEnvironment()): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    ...base,
-    NO_COLOR: "1",
-    CLICOLOR: "0",
-    GH_PAGER: "",
-    GH_PROMPT_DISABLED: "1",
-  };
-  delete env.CLICOLOR_FORCE;
-  delete env.GH_FORCE_TTY;
-  delete env.FORCE_COLOR;
-  return env;
-}
 
 /** Runs a command and answers its trimmed stdout, killing it after `timeoutMs` with a `TimeoutError`. */
 export function runBounded(cmd: string[], { timeoutMs }: { timeoutMs?: number } = {}): string {

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { type Io, nonInteractiveEnv, type Pr, ship, TimeoutError } from "./prShip";
+import { type Io, type Pr, ship, TimeoutError } from "./prShip";
+import { nonInteractiveEnv } from "./shell";
 
 const HEAD = "abc1234def";
 

@@ -9,20 +9,36 @@ export type RunOptions = {
   env?: Record<string, string>;
 };
 
+/**
+ * Strips forced-color and TTY env vars so `gh --json` and `gh api` never emit ANSI escape sequences into captured
+ * stdout (which happens in harnesses that export `CLICOLOR_FORCE=1` or `GH_FORCE_TTY`).
+ */
+export function nonInteractiveEnv(base: NodeJS.ProcessEnv = gitEnvironment()): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...base,
+    NO_COLOR: "1",
+    CLICOLOR: "0",
+    GH_PAGER: "",
+    GH_PROMPT_DISABLED: "1",
+  };
+  delete env.CLICOLOR_FORCE;
+  delete env.GH_FORCE_TTY;
+  delete env.FORCE_COLOR;
+  return env;
+}
+
+/** Quotes a value as one POSIX shell word. */
+export function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 /** Runs a command to completion and returns its trimmed stdout. A failure names the command and shows its output. */
 export function run(
   cmd: string[],
   { allowFail = false, cwd, inherit = false, env }: RunOptions = {},
 ): string {
-  const childEnv: NodeJS.ProcessEnv = { ...gitEnvironment(), ...env };
-  if (!inherit) {
-    // Prevent `gh --json` and similar CLIs from emitting ANSI escapes when a parent harness exports CLICOLOR_FORCE or GH_FORCE_TTY.
-    delete childEnv.CLICOLOR_FORCE;
-    delete childEnv.GH_FORCE_TTY;
-    delete childEnv.FORCE_COLOR;
-    childEnv.NO_COLOR = "1";
-    childEnv.CLICOLOR = "0";
-  }
+  const merged = { ...gitEnvironment(), ...env };
+  const childEnv = inherit ? merged : nonInteractiveEnv(merged);
   const result = spawnSync(cmd[0]!, cmd.slice(1), {
     cwd,
     encoding: "utf8",

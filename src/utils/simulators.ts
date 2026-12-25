@@ -190,7 +190,7 @@ export function drivenRecently(
 type AgentDeviceDaemonInfo = { pid?: number; version?: string };
 type AgentDeviceSession = { name?: string; id?: string; device_udid?: string };
 
-function isPidAlive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

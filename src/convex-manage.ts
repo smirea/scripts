@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type { Argv, ArgumentsCamelCase } from "yargs";
+import { shellQuote } from "./utils/shell";
 
 const composeFile = `services:
   backend:
@@ -73,13 +74,6 @@ const knownEnvKeys = [
 ] as const;
 
 const defaultDeploymentRoot = path.join(os.homedir(), "code", "convex-deployments");
-
-type CreateArgs = {
-  name: string;
-  port?: number;
-  location?: string;
-  boot: boolean;
-};
 
 type EnvMap = Record<string, string>;
 type ComposeRuntime =
@@ -168,7 +162,7 @@ function idOptions(y: Argv): Argv<IdOptions> {
   }) as Argv<IdOptions>;
 }
 
-async function createDeployment(args: CreateArgs) {
+async function createDeployment(args: CreateOptions) {
   validateName(args.name);
 
   const location = expandHome(args.location ?? path.join(defaultDeploymentRoot, args.name));
@@ -203,7 +197,6 @@ async function createDeployment(args: CreateArgs) {
     await disableBootStart(args.name);
   }
 
-  await writeEnv(envPath, env, existingEnv);
   await writeReadme(readmePath, args.name, env, args.boot, compose.command);
 
   process.stdout.write(
@@ -676,10 +669,6 @@ function launchAgentPlist(label: string, startScriptPath: string, location: stri
 `;
 }
 
-function shellQuote(value: string) {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
 function xmlEscape(value: string) {
   return value
     .replaceAll("&", "&amp;")
@@ -701,8 +690,7 @@ async function waitForBackend(port: number) {
         return;
       }
     } catch {
-      await sleep(1_000);
-      continue;
+      // Not listening yet.
     }
 
     await sleep(1_000);

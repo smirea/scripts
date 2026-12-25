@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, join, relative, resolve, sep } from "node:path";
 
 import { allocated, human } from "./disk";
+import { git } from "./shell";
 
 export const DAY_MS = 24 * 60 * 60_000;
 // Repos scaffolded before the iOS app moved to `apps/ios` keep it in `app-ios`.
@@ -22,15 +23,6 @@ export function gitEnvironment() {
   for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"])
     delete env[key];
   return env;
-}
-
-function git(cwd: string, ...args: string[]) {
-  const result = spawnSync("git", ["-C", cwd, ...args], {
-    encoding: "utf8",
-    env: gitEnvironment(),
-  });
-  if (result.status !== 0) throw new Error(result.stderr.trim() || "Git inspection failed.");
-  return result.stdout.trim();
 }
 
 export function runningT3Worktree(
