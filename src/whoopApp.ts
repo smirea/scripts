@@ -463,44 +463,36 @@ export class WhoopAppApi {
 
   /** Lists cached `whoop_days` rows in `[from, to]`, newest first. */
   async days(options: { from: string; to: string }): Promise<WhoopDayRecord[]> {
-    const items: WhoopDayRecord[] = [];
-    const limit = 500;
-    for (let offset = 0; ; offset += limit) {
-      const params = new URLSearchParams({
-        from: options.from,
-        to: options.to,
-        limit: String(limit),
-        offset: String(offset),
-      });
-      const page = await this.request<{ total: number; items: WhoopDayRecord[] }>(
-        `/api/whoop-days?${params.toString()}`,
-      );
-      items.push(...page.items);
-      if (items.length >= page.total || page.items.length < limit) break;
-    }
-    return items;
+    return this.paginate("/api/whoop-days", { from: options.from, to: options.to });
   }
 
   /** Lists cached `whoop_activities` rows belonging to calendar days `[from, to]`, newest first. */
   async activities(options: { from: string; to: string }): Promise<WhoopActivityRecord[]> {
     const fromInstant = `${addUtcDays(options.from, -1)}T00:00:00Z`;
     const toInstant = `${addUtcDays(options.to, 2)}T00:00:00Z`;
-    const items: WhoopActivityRecord[] = [];
+    const items = await this.paginate<WhoopActivityRecord>("/api/whoop-activities", {
+      from: fromInstant,
+      to: toInstant,
+    });
+    return items.filter((activity) => activity.day >= options.from && activity.day <= options.to);
+  }
+
+  private async paginate<T>(pathname: string, range: { from: string; to: string }): Promise<T[]> {
+    const items: T[] = [];
     const limit = 500;
     for (let offset = 0; ; offset += limit) {
       const params = new URLSearchParams({
-        from: fromInstant,
-        to: toInstant,
+        ...range,
         limit: String(limit),
         offset: String(offset),
       });
-      const page = await this.request<{ total: number; items: WhoopActivityRecord[] }>(
-        `/api/whoop-activities?${params.toString()}`,
+      const page = await this.request<{ total: number; items: T[] }>(
+        `${pathname}?${params.toString()}`,
       );
       items.push(...page.items);
       if (items.length >= page.total || page.items.length < limit) break;
     }
-    return items.filter((activity) => activity.day >= options.from && activity.day <= options.to);
+    return items;
   }
 
   /**

@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { createScript } from "./utils/createScript";
 import { intro, note, outro } from "@clack/prompts";
+import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import {
   accessSync,
@@ -51,7 +52,6 @@ const CONTAINER_ATOM_TYPES = new Set([
 ]);
 
 type SetupCheckId =
-  | "sqlite"
   | "voice-memos-app"
   | "full-disk-access"
   | "voice-memos-data"
@@ -378,7 +378,6 @@ function runSetupPermissions(args: CliArgs): void {
 function runSetupChecks(args: CliArgs): SetupCheckResult[] {
   const storage = resolveVoiceMemoStorageLocation();
   return [
-    checkSqliteAvailable(),
     checkVoiceMemosAppInstalled(),
     checkFullDiskAccess(storage),
     checkVoiceMemosDataPresence(storage),
@@ -386,19 +385,6 @@ function runSetupChecks(args: CliArgs): SetupCheckResult[] {
     checkAppleEventsAutomation(),
     checkGeminiApiKey(),
   ];
-}
-
-function checkSqliteAvailable(): SetupCheckResult {
-  const result = spawnSync("sqlite3", ["-version"], { encoding: "utf8" });
-  const ok = result.status === 0;
-  return {
-    id: "sqlite",
-    label: "sqlite3 CLI",
-    ok,
-    required: true,
-    details: ok ? `${(result.stdout ?? "").trim()}` : "sqlite3 is not available on PATH.",
-    fix: "Install sqlite3 and ensure it is available on PATH.",
-  };
 }
 
 function checkVoiceMemosAppInstalled(): SetupCheckResult {
@@ -598,64 +584,21 @@ function openSettingsUrls(urls: readonly string[]): void {
 function resolveVoiceMemoStorageLocation(): VoiceMemoStorageLocation {
   const home = requireEnv("HOME");
   const candidates: VoiceMemoStorageLocation[] = [
-    {
-      recordingsDir: path.join(
-        home,
-        "Library",
-        "Group Containers",
-        "group.com.apple.VoiceMemos.shared",
-        "Recordings",
-      ),
-      databasePath: path.join(
-        home,
-        "Library",
-        "Group Containers",
-        "group.com.apple.VoiceMemos.shared",
-        "Recordings",
-        "CloudRecordings.db",
-      ),
-    },
-    {
-      recordingsDir: path.join(
-        home,
-        "Library",
-        "Containers",
-        "com.apple.VoiceMemos",
-        "Data",
-        "Library",
-        "Application Support",
-        "Recordings",
-      ),
-      databasePath: path.join(
-        home,
-        "Library",
-        "Containers",
-        "com.apple.VoiceMemos",
-        "Data",
-        "Library",
-        "Application Support",
-        "Recordings",
-        "CloudRecordings.db",
-      ),
-    },
-    {
-      recordingsDir: path.join(
-        home,
-        "Library",
-        "Application Support",
-        "com.apple.voicememos",
-        "Recordings",
-      ),
-      databasePath: path.join(
-        home,
-        "Library",
-        "Application Support",
-        "com.apple.voicememos",
-        "Recordings",
-        "CloudRecordings.db",
-      ),
-    },
-  ];
+    ["Library", "Group Containers", "group.com.apple.VoiceMemos.shared", "Recordings"],
+    [
+      "Library",
+      "Containers",
+      "com.apple.VoiceMemos",
+      "Data",
+      "Library",
+      "Application Support",
+      "Recordings",
+    ],
+    ["Library", "Application Support", "com.apple.voicememos", "Recordings"],
+  ].map((segments) => {
+    const recordingsDir = path.join(home, ...segments);
+    return { recordingsDir, databasePath: path.join(recordingsDir, "CloudRecordings.db") };
+  });
 
   const existing = candidates.find((candidate) => existsSync(candidate.databasePath));
   if (existing) {
@@ -837,14 +780,14 @@ function loadCloudRecordings(storage: VoiceMemoStorageLocation): VoiceMemoRecord
       r.ZPATH AS rel_path,
       r.ZDATE AS recorded_at,
       r.ZDURATION AS duration_seconds,
-      COALESCE(NULLIF(r.ZENCRYPTEDTITLE, ''), NULLIF(r.ZCUSTOMLABELFORSORTING, ''), NULLIF(r.ZCUSTOMLABEL, '')) AS title,
-      f.ZENCRYPTEDNAME AS folder_name
+      CAST(COALESCE(NULLIF(r.ZENCRYPTEDTITLE, ''), NULLIF(r.ZCUSTOMLABELFORSORTING, ''), NULLIF(r.ZCUSTOMLABEL, '')) AS TEXT) AS title,
+      CAST(f.ZENCRYPTEDNAME AS TEXT) AS folder_name
     FROM ZCLOUDRECORDING r
     LEFT JOIN ZFOLDER f ON f.Z_PK = r.ZFOLDER
     ORDER BY r.ZDATE ASC;
   `;
 
-  const rows = runSqliteJson(storage.databasePath, sql);
+  const rows = querySqlite(storage.databasePath, sql);
   const recordings: VoiceMemoRecording[] = [];
 
   for (const row of rows) {
@@ -878,12 +821,12 @@ function loadLegacyRecordings(storage: VoiceMemoStorageLocation): VoiceMemoRecor
       r.ZPATH AS rel_path,
       r.ZDATE AS recorded_at,
       r.ZDURATION AS duration_seconds,
-      NULLIF(r.ZCUSTOMLABEL, '') AS title
+      CAST(NULLIF(r.ZCUSTOMLABEL, '') AS TEXT) AS title
     FROM ZRECORDING r
     ORDER BY r.ZDATE ASC;
   `;
 
-  const rows = runSqliteJson(storage.databasePath, sql);
+  const rows = querySqlite(storage.databasePath, sql);
   const recordings: VoiceMemoRecording[] = [];
 
   for (const row of rows) {
@@ -970,33 +913,17 @@ function resolveRecordingSourcePath(
 
 function tableExists(databasePath: string, tableName: string): boolean {
   const sql = `SELECT name FROM sqlite_master WHERE type='table' AND name='${escapeSqlLiteral(tableName)}';`;
-  const rows = runSqliteJson(databasePath, sql);
+  const rows = querySqlite(databasePath, sql);
   return rows.length > 0;
 }
 
-function runSqliteJson(databasePath: string, sql: string): Record<string, unknown>[] {
-  const result = spawnSync("sqlite3", ["-readonly", "-json", databasePath, sql], {
-    encoding: "utf8",
-  });
-  if (result.error) {
-    throw new Error(`sqlite3 failed: ${result.error.message}`);
+function querySqlite(databasePath: string, sql: string): Record<string, unknown>[] {
+  const db = new Database(databasePath, { readonly: true });
+  try {
+    return db.query(sql).all() as Record<string, unknown>[];
+  } finally {
+    db.close();
   }
-  if (result.status !== 0) {
-    const stderr = `${result.stderr ?? ""}`.trim();
-    throw new Error(stderr || `sqlite3 query failed for ${databasePath}`);
-  }
-
-  const stdout = `${result.stdout ?? ""}`.trim();
-  if (!stdout) {
-    return [];
-  }
-  const parsed = JSON.parse(stdout) as unknown;
-  if (!Array.isArray(parsed)) {
-    throw new Error("sqlite3 --json output is not an array.");
-  }
-  return parsed.filter(
-    (item): item is Record<string, unknown> => Boolean(item) && typeof item === "object",
-  );
 }
 
 function readExportState(outDir: string): ExportState {
