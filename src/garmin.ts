@@ -2,6 +2,7 @@
 import { createScript } from "./utils/createScript";
 
 import { addDays, format, isValid, parseISO, startOfDay } from "date-fns";
+import type { Argv } from "yargs";
 
 import env from "./env";
 import {
@@ -27,6 +28,7 @@ import {
   type HeartRatePoint,
 } from "./garminStrain";
 import { formatDurationMilliseconds } from "./utils/date";
+import { mapLimited } from "./utils/mapLimited";
 import {
   RAW_DATA_DIR,
   REFRESH_OPTION,
@@ -282,6 +284,27 @@ function parseDay(value: string, flag: string): Date {
   return date;
 }
 
+/** `--days`/`--start`/`--end`, which `resolveRange` reads. */
+function rangeOptions<T>(cli: Argv<T>, days = "Days") {
+  return cli
+    .option("days", {
+      alias: "d",
+      type: "number",
+      default: 7,
+      describe: `${days} to include, ending at --end, when --start is not given`,
+    })
+    .option("start", {
+      alias: ["since", "s"],
+      type: "string",
+      describe: "First day (YYYY-MM-DD)",
+    })
+    .option("end", {
+      alias: ["until", "e"],
+      type: "string",
+      describe: "Last day (YYYY-MM-DD), default today",
+    });
+}
+
 function resolveRange(args: { start?: string; end?: string; days: number }): Range {
   if (!Number.isInteger(args.days) || args.days < 1)
     throw new Error(`--days must be a positive integer, got ${args.days}.`);
@@ -316,18 +339,6 @@ function weekly<T>(
 
 function daily<T>(dataset: string, date: string, fetch: () => Promise<T>): Promise<T> {
   return cachedJson(dayChunk(`garmin/${dataset}`, date, DAY_SETTLE_DAYS), fetch);
-}
-
-async function mapLimited<T, R>(
-  items: T[],
-  limit: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results: R[] = [];
-  for (let index = 0; index < items.length; index += limit) {
-    results.push(...(await Promise.all(items.slice(index, index + limit).map(fn))));
-  }
-  return results;
 }
 
 /** Activities that started on `startDate`..`endDate`, newest first. */
@@ -853,6 +864,23 @@ async function fetchIntraday(personal: PersonalApi, connect: ConnectApi | null, 
 
 type Intraday = Awaited<ReturnType<typeof fetchIntraday>>;
 
+function summarizeSeries(series: Record<string, { time: string; value: number }[]>) {
+  return Object.entries(series).map(([metric, samples]) => {
+    const values = samples.map((sample) => sample.value);
+    return {
+      metric,
+      samples: values.length,
+      min: values.length ? Math.min(...values) : "",
+      avg: values.length
+        ? formatDisplayNumber(values.reduce((sum, value) => sum + value, 0) / values.length)
+        : "",
+      max: values.length ? Math.max(...values) : "",
+      from: samples[0]?.time.slice(11) ?? "",
+      to: samples.at(-1)?.time.slice(11) ?? "",
+    };
+  });
+}
+
 function renderIntraday(data: Intraday, outputFormat: ReturnType<typeof parseOutputFormat>): void {
   if (outputFormat === "json") {
     process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
@@ -873,22 +901,7 @@ function renderIntraday(data: Intraday, outputFormat: ReturnType<typeof parseOut
     process.stdout.write(renderCsvRecords(rows, ["time", "end", "metric", "value"]));
     return;
   }
-  renderTableRecords(
-    Object.entries(data.series).map(([metric, series]) => {
-      const values = series.map((sample) => sample.value);
-      return {
-        metric,
-        samples: values.length,
-        min: values.length ? Math.min(...values) : "",
-        avg: values.length
-          ? formatDisplayNumber(values.reduce((sum, value) => sum + value, 0) / values.length)
-          : "",
-        max: values.length ? Math.max(...values) : "",
-        from: series[0]?.time.slice(11) ?? "",
-        to: series.at(-1)?.time.slice(11) ?? "",
-      };
-    }),
-  );
+  renderTableRecords(summarizeSeries(data.series));
   if (data.sleep_stages.length) {
     renderTableRecords(
       data.sleep_stages.map((stage) => ({
@@ -922,22 +935,7 @@ function renderWellnessFit(
     process.stdout.write(renderCsvRecords(rows, ["time", "metric", "value"]));
     return;
   }
-  renderTableRecords(
-    Object.entries(data.series).map(([metric, series]) => {
-      const values = series.map((sample) => sample.value);
-      return {
-        metric,
-        samples: values.length,
-        min: values.length ? Math.min(...values) : "",
-        avg: values.length
-          ? formatDisplayNumber(values.reduce((sum, value) => sum + value, 0) / values.length)
-          : "",
-        max: values.length ? Math.max(...values) : "",
-        from: series[0]?.time.slice(11) ?? "",
-        to: series.at(-1)?.time.slice(11) ?? "",
-      };
-    }),
-  );
+  renderTableRecords(summarizeSeries(data.series));
   const summaryRows: Record<string, CsvValue>[] = [];
   if (data.summary.resting_hr) {
     summaryRows.push({
@@ -975,15 +973,7 @@ function renderActivityFit(
     return;
   }
   if (outputFormat === "csv" || outputFormat === "csv:full") {
-    const rows: Record<string, CsvValue>[] = data.records.map((rec) => ({
-      time: rec.time,
-      heart_rate: rec.heart_rate,
-      distance_m: rec.distance_m,
-      speed_mps: rec.speed_mps,
-      cadence: rec.cadence,
-      altitude_m: rec.altitude_m,
-      power_w: rec.power_w,
-    }));
+    const rows: Record<string, CsvValue>[] = data.records.map((rec) => ({ ...rec }));
     process.stdout.write(
       renderCsvRecords(rows, [
         "time",
@@ -1159,31 +1149,14 @@ const cli = createScript("garmin")
     ["daily", "$0"],
     "One row per day: sleep, restorative sleep, HRV, resting HR, readiness, Body Battery, WHOOP-style strain (estimated from heart rate, sleep onset to next sleep onset), stress, steps, and activities",
     (cli) =>
-      cli
-        .option("days", {
-          alias: "d",
-          type: "number",
-          default: 7,
-          describe: "Days to include, ending at --end, when --start is not given",
-        })
-        .option("start", {
-          alias: ["since", "s"],
-          type: "string",
-          describe: "First day (YYYY-MM-DD)",
-        })
-        .option("end", {
-          alias: ["until", "e"],
-          type: "string",
-          describe: "Last day (YYYY-MM-DD), default today",
-        })
-        .option("format", {
-          alias: "f",
-          type: "string",
-          choices: OUTPUT_FORMATS,
-          default: "table",
-          describe:
-            "table and csv show the main columns; json and csv:full add sleep stages, bedtime, health status, skin temp, VO2 max, calories, and more",
-        }),
+      rangeOptions(cli).option("format", {
+        alias: "f",
+        type: "string",
+        choices: OUTPUT_FORMATS,
+        default: "table",
+        describe:
+          "table and csv show the main columns; json and csv:full add sleep stages, bedtime, health status, skin temp, VO2 max, calories, and more",
+      }),
     async (argv) => {
       const outputFormat = parseOutputFormat(argv.format);
       const range = resolveRange(argv);
@@ -1377,31 +1350,14 @@ const cli = createScript("garmin")
     "strain-compare",
     "WHOOP's strain next to this script's estimate from WHOOP's 6-second heart rate and from Garmin's, per WHOOP day and workout. Needs a WHOOP app session (`whoop-pull --app-login`)",
     (cli) =>
-      cli
-        .option("days", {
-          alias: "d",
-          type: "number",
-          default: 7,
-          describe: "WHOOP days to include, ending at --end, when --start is not given",
-        })
-        .option("start", {
-          alias: ["since", "s"],
-          type: "string",
-          describe: "First day (YYYY-MM-DD)",
-        })
-        .option("end", {
-          alias: ["until", "e"],
-          type: "string",
-          describe: "Last day (YYYY-MM-DD), default today",
-        })
-        .option("format", {
-          alias: "f",
-          type: "string",
-          choices: OUTPUT_FORMATS,
-          default: "table",
-          describe:
-            "json adds a 5-minute timeline per day: both heart rates and the strain built from each",
-        }),
+      rangeOptions(cli, "WHOOP days").option("format", {
+        alias: "f",
+        type: "string",
+        choices: OUTPUT_FORMATS,
+        default: "table",
+        describe:
+          "json adds a 5-minute timeline per day: both heart rates and the strain built from each",
+      }),
     async (argv) => {
       const outputFormat = parseOutputFormat(argv.format);
       const range = resolveRange(argv);
@@ -1510,30 +1466,13 @@ const cli = createScript("garmin")
     "activities",
     "List recorded activities with their ids (for delete-activity)",
     (cli) =>
-      cli
-        .option("days", {
-          alias: "d",
-          type: "number",
-          default: 7,
-          describe: "Days to include, ending at --end, when --start is not given",
-        })
-        .option("start", {
-          alias: ["since", "s"],
-          type: "string",
-          describe: "First day (YYYY-MM-DD)",
-        })
-        .option("end", {
-          alias: ["until", "e"],
-          type: "string",
-          describe: "Last day (YYYY-MM-DD), default today",
-        })
-        .option("format", {
-          alias: "f",
-          type: "string",
-          choices: OUTPUT_FORMATS,
-          default: "table",
-          describe: "Output format",
-        }),
+      rangeOptions(cli).option("format", {
+        alias: "f",
+        type: "string",
+        choices: OUTPUT_FORMATS,
+        default: "table",
+        describe: "Output format",
+      }),
     async (argv) => {
       const range = resolveRange(argv);
       const activities = await fetchActivities(

@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import path from "node:path";
 
 import env from "./env";
+import { mapLimited } from "./utils/mapLimited";
 import { renderCsvRecords, renderTableRecords, type CsvValue } from "./utils/output";
 
 const API_BASE_URL = "https://subscription.cookunity.com/sdui-service";
@@ -143,7 +144,7 @@ async function runCatalog(args: CatalogArgs): Promise<void> {
   collectProducts(menu, products, ["Menu"], args.date);
   const clusters = extractLazyClusters(menu);
   log(args.quiet, `Fetching ${clusters.length} menu sections...`);
-  await mapConcurrent(clusters, args.concurrency, async (cluster) => {
+  await mapLimited(clusters, args.concurrency, async (cluster) => {
     const response = await client.get(withQuery(cluster.path, cluster.params));
     collectProducts(response, products, cluster.sections, args.date);
   });
@@ -225,7 +226,7 @@ async function hydrateDetails(
   quiet: boolean,
 ): Promise<void> {
   const entries = [...products.entries()];
-  await mapConcurrent(entries, concurrency, async ([inventoryId, product]) => {
+  await mapLimited(entries, concurrency, async ([inventoryId, product]) => {
     try {
       const detail = await client.get(
         `/menu/product/${encodeURIComponent(inventoryId)}?date=${encodeURIComponent(date)}`,
@@ -439,23 +440,6 @@ function toCsvRow(product: CatalogProduct): Record<string, CsvValue> {
     link: product.link,
     api_url: product.apiUrl,
   };
-}
-
-async function mapConcurrent<T>(
-  values: T[],
-  concurrency: number,
-  callback: (value: T) => Promise<void>,
-): Promise<void> {
-  let nextIndex = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, values.length) }, async () => {
-      while (nextIndex < values.length) {
-        const value = values[nextIndex];
-        nextIndex += 1;
-        if (value !== undefined) await callback(value);
-      }
-    }),
-  );
 }
 
 function readText(value: unknown): string | null {
