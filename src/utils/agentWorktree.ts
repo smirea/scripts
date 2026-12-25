@@ -719,16 +719,22 @@ export function teardown(
   const prs = pullRequests(current.main);
   const pr =
     prs && mergedPrFor(current.main, prs, entry.head, [entry.branch, t3Branch(entry.path)]);
-  if (!pr && !force)
-    throw new Error(
-      `No merged PR holds every commit of ${entry.path}. Pass --force to tear it down anyway.`,
-    );
-  removeWorktree(current.main, entry, Boolean(pr) || deleteBranch);
   const main = defaultBranch(current.main);
+  // A delegate's branch reaches the default branch inside its parent's PR and has none of its own. A worktree without
+  // commits is on it too, so its uncommitted work has to count.
+  const landed =
+    entry.head &&
+    contains(current.main, `origin/${main}`, entry.head) &&
+    !(existsSync(entry.path) && git(entry.path, "status", "--porcelain"));
+  if (!pr && !landed && !force)
+    throw new Error(
+      `No merged PR holds every commit of ${entry.path}, and it isn't clean on origin/${main}. Pass --force to tear it down anyway.`,
+    );
+  removeWorktree(current.main, entry, Boolean(pr || landed) || deleteBranch);
   if (git(current.main, "branch", "--show-current") === main)
     run(["git", "-C", current.main, "pull", "--ff-only", "origin", main], { allowFail: true });
   else run(["git", "-C", current.main, "fetch", "origin", `${main}:${main}`], { allowFail: true });
-  return `Tore down ${entry.path}${pr ? ` (${pr.url})` : ""}.`;
+  return `Tore down ${entry.path}${pr ? ` (${pr.url})` : landed ? ` (on origin/${main})` : ""}.`;
 }
 
 /** What a thread leaves running when it settles: its servers, simulators, and build caches; then gc its repository. */
