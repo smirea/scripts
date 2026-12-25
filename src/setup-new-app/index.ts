@@ -599,21 +599,22 @@ function scaffoldApp(args: ScaffoldArgs) {
       ),
       to: "tsconfig.json",
     });
-    const swiftJob = textBlock`
-			# Core's tests run on the Mac with no simulator. The first run in a new worktree also compiles the package.
-			- name: swift-test
-			  root: apps/ios/
-			  glob: '*.swift'
-			  run: unset $(git rev-parse --local-env-vars); [ ! -d Tests ] || swift test
+    if (args.type === "monorepo-swift") {
+      const swiftHook = textBlock`
+			pre-push:
+			  commands:
+			    # Core's tests run on the Mac with no simulator, and nothing in CI repeats them. The first run in a new worktree
+			    # also compiles the package.
+			    swift-test:
+			      root: apps/ios/
+			      glob: "*.swift"
+			      run: unset $(git rev-parse --local-env-vars); [ ! -d Tests ] || swift test
 		`;
-    disk.writeFile(
-      "lefthook.yml",
-      fs
-        .readFileSync(disk.getAbsolutePath("lefthook.yml"), "utf8")
-        .replace(/^( *)# __SWIFT_JOB__\n/m, (_, indent: string) =>
-          args.type === "monorepo-swift" ? swiftJob.replaceAll(/^/gm, indent) + "\n" : "",
-        ),
-    );
+      disk.writeFile(
+        "lefthook.yml",
+        `${fs.readFileSync(disk.getAbsolutePath("lefthook.yml"), "utf8").trimEnd()}\n\n${swiftHook.trimEnd()}\n`,
+      );
+    }
   }
   cmd.setCWD(root);
 

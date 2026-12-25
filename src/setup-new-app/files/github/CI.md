@@ -10,7 +10,7 @@ The pre-commit hook already ran lint, typecheck, and the tests before the commit
 
 Apps using env-manager never install or run it in CI: it is a global tool on the developer's machine. The committed readers (`env.ts`) and, for an Xcode target, `Config/check-env.sh` validate the environment wherever the code runs. Bun loads the tracked `.env` defaults for scripts run from the repository root. Where targets live in subdirectories, the workflow's top-level `env:` repeats the required defaults, because subdirectory scripts and xcodebuild read the process environment, and `Config/Base.xcconfig` includes the generated xcconfig only when it exists. Push deploy credentials to the repository's secrets with `env-manager sync github <env> --only <NAMES>`. Keep defaults harmless and complete enough for CI. If a test needs a credential, supply it explicitly through GitHub Actions secrets. Never commit `.env.local` or native local secrets, and never cache environment outputs.
 
-CI has no job that needs a Mac. An app's `Core` tests run in the pre-commit hook, and its TestFlight workflow, when it has one, compiles the app.
+CI has no job that needs a Mac. An app's `Core` tests run in the pre-push hook, and its TestFlight workflow, when it has one, compiles the app.
 
 <!-- Recorded by claude-code/claude-opus-5-6 (unknown) at the user's request, for tests and checks in CI. The Mac jobs repeated the hook's tests and the TestFlight compile, and pull requests waited or failed because GitHub had no Mac runner to give them. -->
 
